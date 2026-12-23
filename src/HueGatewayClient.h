@@ -30,6 +30,7 @@ struct HueGatewayLightState
     bool supportsColorTemp;
     bool supportsColor;
     String id;
+    String ownerRid;  // device the light belongs to
     String name;
     String room;
     String roomRid;
@@ -67,31 +68,36 @@ struct HueGatewayTargetInfo
 struct HueGatewayMotionState
 {
     String id;
+    String ownerRid;         // Gerät, zu dem der Sensor gehört
     bool motionDetected;
     bool reachable;
+    bool reachableKnown;     // false = Erreichbarkeit nicht lesbar
     // Optionale Zusatzdaten (NaN / 255 wenn nicht verfügbar)
     float temperature;       // °C, NAN wenn nicht verfügbar
-    float lightLevelLux;     // Lux, 0 wenn nicht verfügbar
+    float lightLevelLux;     // Lux, NAN wenn nicht verfügbar
     uint8_t batteryPercent;  // 0-100, 255 wenn nicht verfügbar
 
     HueGatewayMotionState()
-        : motionDetected(false), reachable(true)
-        , temperature(NAN), lightLevelLux(0.0f), batteryPercent(255) {}
+        : motionDetected(false), reachable(false), reachableKnown(false)
+        , temperature(NAN), lightLevelLux(NAN), batteryPercent(255) {}
 };
 
 struct HueGatewayContactState
 {
     String id;
+    String ownerRid;         // Gerät, zu dem der Sensor gehört
     bool contactOpen;        // true = geöffnet (no_contact), false = geschlossen (contact)
     bool reachable;
+    bool reachableKnown;     // false = Erreichbarkeit nicht lesbar
     // Optionale Zusatzdaten
     bool tampered;           // Sabotagekontakt ausgelöst
+    bool tamperKnown;        // false = Sabotage-Status nicht lesbar
     float temperature;       // °C, NAN wenn nicht verfügbar
     uint8_t batteryPercent;  // 0-100, 255 wenn nicht verfügbar
 
     HueGatewayContactState()
-        : contactOpen(false), reachable(true)
-        , tampered(false), temperature(NAN), batteryPercent(255) {}
+        : contactOpen(false), reachable(false), reachableKnown(false)
+        , tampered(false), tamperKnown(false), temperature(NAN), batteryPercent(255) {}
 };
 
 struct HueGatewayButtonState
@@ -128,9 +134,13 @@ struct HueGatewayServiceRid
 /** Sensorereignis aus dem SSE-Eventstream (Bewegungsmelder, Kontakt, Taster, Drehregler) */
 struct HueGatewayEventSensorUpdate
 {
-    enum class Type { Unknown, Motion, Contact, Button, Rotary };
+    enum class Type { Unknown, Motion, Contact, Button, Rotary,
+                      // Device services: resourceId holds the owner (device) RID
+                      Reachable, Temperature, LightLevel, Battery, Tamper };
     Type type;
     String resourceId;
+    // Device services: °C, lux, percent, or 0/1
+    float value;
     // Motion
     bool motionDetected;
     // Contact
@@ -397,6 +407,8 @@ public:
     bool fetchTamperByOwner(const String& ownerRid, bool& tampered);
     /** Liest Zigbee-Erreichbarkeit (über Besitzer-RID). */
     bool fetchZigbeeReachableByOwner(const String& ownerRid, bool& reachable);
+    /** Rechnet den Hue-Wert light_level (10000 * log10(lux) + 1) in Lux um. */
+    static float hueLightLevelToLux(int32_t level);
     /** Ermittelt die Besitzer-RID (Device) aus einer beliebigen Resource-Response. */
     bool getOwnerRidFromResource(const String& resourceType, const String& resourceId, String& ownerRid);
 
@@ -517,6 +529,7 @@ private:
     String buildUrl(const String& endpoint);
     static void xyToRgb(float x, float y, uint8_t& red, uint8_t& green, uint8_t& blue);
     int parseEventPayload(const String& payload, HueGatewayEventLightUpdate* updates, int maxUpdates);
+    JsonObjectConst findServiceByOwner(const char* rtype, const char* field, const String& ownerRid, JsonDocument& doc);
     int parseEventPayloadFull(const String& payload,
                               HueGatewayEventLightUpdate* lightUpdates, int maxLightUpdates,
                               HueGatewayEventSensorUpdate* sensorUpdates, int maxSensorUpdates,

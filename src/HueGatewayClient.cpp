@@ -11,6 +11,7 @@ namespace
 {
 static constexpr size_t kMaxEventLineChars = 4096U;
 static constexpr size_t kMaxEventPayloadChars = 8192U;
+static constexpr size_t kServiceListDocSize = 16384U;
 #if defined(DEVICE_REG1_LAN_TP_BASE) || defined(DEVICE_DEV_REG1_LAN_TP_Base_V00_11)
 static constexpr uint32_t kTlsMinInternalFreeBytes = 46000U;
 static constexpr uint32_t kTlsMinInternalLargestBlockBytes = 32000U;
@@ -373,6 +374,7 @@ int HueGatewayClient::getLights(HueGatewayLightState* lights, int maxLights, boo
         lights[count].name = light["metadata"]["name"].as<String>();
         lights[count].on = light["on"]["on"].as<bool>();
         String ownerRid = light["owner"]["rid"].as<String>();
+        lights[count].ownerRid = ownerRid;
 
         float brightnessPct = light["dimming"]["brightness"].as<float>();
         lights[count].brightness = static_cast<uint8_t>(roundf(brightnessPct * 2.54f));
@@ -2893,14 +2895,14 @@ bool HueGatewayClient::getMotionState(const String& motionRid, HueGatewayMotionS
     state.motionDetected = item["motion"]["motion"] | false;
 
     // Besitzer-RID für optionale Zusatzdaten ermitteln
-    state.reachable = true;
     String ownerRid;
     if (item["owner"]["rtype"].as<String>() == "device")
         ownerRid = item["owner"]["rid"].as<String>();
 
     if (ownerRid.length() > 0)
     {
-        fetchZigbeeReachableByOwner(ownerRid, state.reachable);
+        state.ownerRid = ownerRid;
+        state.reachableKnown = fetchZigbeeReachableByOwner(ownerRid, state.reachable);
         fetchTemperatureByOwner(ownerRid, state.temperature);
         fetchLightLevelByOwner(ownerRid, state.lightLevelLux);
         fetchBatteryByOwner(ownerRid, state.batteryPercent);
@@ -2933,15 +2935,15 @@ bool HueGatewayClient::getContactState(const String& contactRid, HueGatewayConta
     state.contactOpen = (strcmp(reportState, "no_contact") == 0);
 
     // Besitzer-RID für optionale Zusatzdaten
-    state.reachable = true;
     String ownerRid;
     if (item["owner"]["rtype"].as<String>() == "device")
         ownerRid = item["owner"]["rid"].as<String>();
 
     if (ownerRid.length() > 0)
     {
-        fetchZigbeeReachableByOwner(ownerRid, state.reachable);
-        fetchTamperByOwner(ownerRid, state.tampered);
+        state.ownerRid = ownerRid;
+        state.reachableKnown = fetchZigbeeReachableByOwner(ownerRid, state.reachable);
+        state.tamperKnown = fetchTamperByOwner(ownerRid, state.tampered);
         fetchTemperatureByOwner(ownerRid, state.temperature);
         fetchBatteryByOwner(ownerRid, state.batteryPercent);
     }
@@ -2964,99 +2966,75 @@ bool HueGatewayClient::getOwnerRidFromResource(const String& resourceType, const
     return ownerRid.length() > 0;
 }
 
-bool HueGatewayClient::fetchTemperatureByOwner(const String& ownerRid, float& celsius)
+// Finds the service of one device in the list of all services of that type. The filter
+// keeps the reply small: unfiltered it only fit a handful of devices.
+JsonObjectConst HueGatewayClient::findServiceByOwner(const char* rtype, const char* field, const String& ownerRid, JsonDocument& doc)
 {
-    if (!_initialized) return false;
-    DynamicJsonDocument doc(2048);
-    const int sc = httpGet("/clip/v2/resource/temperature", doc);
-    if (!isHttpSuccessStatus(sc)) return false;
+    if (!_initialized) return JsonObjectConst();
+    StaticJsonDocument<256> filterDoc;
+    filterDoc["data"][0]["owner"]["rid"] = true;
+    filterDoc["data"][0][field] = true;
+    const int sc = httpGet(String("/clip/v2/resource/") + rtype, doc, &filterDoc);
+    if (!isHttpSuccessStatus(sc)) return JsonObjectConst();
     for (JsonObjectConst item : doc["data"].as<JsonArrayConst>())
     {
         if (item["owner"]["rid"].as<String>() == ownerRid)
-        {
-            celsius = item["temperature"]["temperature"] | NAN;
-            return !isnan(celsius);
-        }
+            return item;
     }
-    return false;
+    return JsonObjectConst();
+}
+
+float HueGatewayClient::hueLightLevelToLux(int32_t level)
+{
+    return (level > 1) ? powf(10.0f, (level - 1) / 10000.0f) : 0.0f;
+}
+
+bool HueGatewayClient::fetchTemperatureByOwner(const String& ownerRid, float& celsius)
+{
+    DynamicJsonDocument doc(kServiceListDocSize);
+    JsonObjectConst item = findServiceByOwner("temperature", "temperature", ownerRid, doc);
+    if (item.isNull()) return false;
+    celsius = item["temperature"]["temperature"] | NAN;
+    return !isnan(celsius);
 }
 
 bool HueGatewayClient::fetchLightLevelByOwner(const String& ownerRid, float& lux)
 {
-    if (!_initialized) return false;
-    DynamicJsonDocument doc(2048);
-    const int sc = httpGet("/clip/v2/resource/light_level", doc);
-    if (!isHttpSuccessStatus(sc)) return false;
-    for (JsonObjectConst item : doc["data"].as<JsonArrayConst>())
-    {
-        if (item["owner"]["rid"].as<String>() == ownerRid)
-        {
-            // Hue light_level: 10000 * log10(lux) + 1 → Rückrechnung
-            const int32_t hueLux = item["light"]["light_level"] | 0;
-            lux = (hueLux > 1) ? powf(10.0f, (hueLux - 1) / 10000.0f) : 0.0f;
-            return true;
-        }
-    }
-    return false;
+    DynamicJsonDocument doc(kServiceListDocSize);
+    JsonObjectConst item = findServiceByOwner("light_level", "light", ownerRid, doc);
+    JsonVariantConst level = item["light"]["light_level"];
+    if (level.isNull()) return false;
+    lux = hueLightLevelToLux(level.as<int32_t>());
+    return true;
 }
 
 bool HueGatewayClient::fetchBatteryByOwner(const String& ownerRid, uint8_t& percent)
 {
-    if (!_initialized) return false;
-    DynamicJsonDocument doc(2048);
-    const int sc = httpGet("/clip/v2/resource/device_power", doc);
-    if (!isHttpSuccessStatus(sc)) return false;
-    for (JsonObjectConst item : doc["data"].as<JsonArrayConst>())
-    {
-        if (item["owner"]["rid"].as<String>() == ownerRid)
-        {
-            const int pct = item["power_state"]["battery_level"] | -1;
-            if (pct >= 0)
-            {
-                percent = static_cast<uint8_t>(min(pct, 100));
-                return true;
-            }
-        }
-    }
-    return false;
+    DynamicJsonDocument doc(kServiceListDocSize);
+    JsonObjectConst item = findServiceByOwner("device_power", "power_state", ownerRid, doc);
+    const int pct = item["power_state"]["battery_level"] | -1;
+    if (pct < 0) return false;
+    percent = static_cast<uint8_t>(min(pct, 100));
+    return true;
 }
 
 bool HueGatewayClient::fetchTamperByOwner(const String& ownerRid, bool& tampered)
 {
-    if (!_initialized) return false;
-    DynamicJsonDocument doc(2048);
-    const int sc = httpGet("/clip/v2/resource/tamper", doc);
-    if (!isHttpSuccessStatus(sc)) return false;
-    for (JsonObjectConst item : doc["data"].as<JsonArrayConst>())
-    {
-        if (item["owner"]["rid"].as<String>() == ownerRid)
-        {
-            for (JsonObjectConst report : item["tamper_reports"].as<JsonArrayConst>())
-            {
-                tampered = (report["state"].as<String>() == "tampered");
-                return true;
-            }
-        }
-    }
-    return false;
+    DynamicJsonDocument doc(kServiceListDocSize);
+    JsonObjectConst item = findServiceByOwner("tamper", "tamper_reports", ownerRid, doc);
+    if (item.isNull()) return false;
+    // No report yet means the sensor was never tampered with.
+    tampered = (item["tamper_reports"][0]["state"].as<String>() == "tampered");
+    return true;
 }
 
 bool HueGatewayClient::fetchZigbeeReachableByOwner(const String& ownerRid, bool& reachable)
 {
-    if (!_initialized) return false;
-    DynamicJsonDocument doc(2048);
-    const int sc = httpGet("/clip/v2/resource/zigbee_connectivity", doc);
-    if (!isHttpSuccessStatus(sc)) return false;
-    for (JsonObjectConst item : doc["data"].as<JsonArrayConst>())
-    {
-        if (item["owner"]["rid"].as<String>() == ownerRid)
-        {
-            const String status = item["status"].as<String>();
-            reachable = (status == "connected");
-            return true;
-        }
-    }
-    return false;
+    DynamicJsonDocument doc(kServiceListDocSize);
+    JsonObjectConst item = findServiceByOwner("zigbee_connectivity", "status", ownerRid, doc);
+    if (item.isNull()) return false;
+    reachable = (item["status"].as<String>() == "connected");
+    return true;
 }
 
 bool HueGatewayClient::getButtonState(const String& buttonRid, HueGatewayButtonState& state)
@@ -3101,9 +3079,17 @@ int HueGatewayClient::parseEventPayloadFull(const String& payload,
     if (sensorUpdates == nullptr || maxSensorUpdates <= 0 || payload.length() == 0)
         return lightCount;
 
+    // Filtered: one payload can carry many light updates as well, which would
+    // otherwise fill the document and drop the sensor events with them.
+    StaticJsonDocument<512> filterDoc;
+    JsonObject filterItem = filterDoc[0]["data"][0].to<JsonObject>();
+    for (const char* key : {"id", "type", "owner", "motion", "contact_report", "button", "metadata",
+                            "relative_rotary", "status", "temperature", "light", "power_state", "tamper_reports"})
+        filterItem[key] = true;
+
     static DynamicJsonDocument sensorDoc(4096);
     sensorDoc.clear();
-    if (deserializeJson(sensorDoc, payload) != DeserializationError::Ok)
+    if (deserializeJson(sensorDoc, payload, DeserializationOption::Filter(filterDoc)) != DeserializationError::Ok)
         return lightCount;
 
     JsonArrayConst events = sensorDoc.as<JsonArrayConst>();
@@ -3120,7 +3106,49 @@ int HueGatewayClient::parseEventPayloadFull(const String& payload,
             if (id[0] == '\0')
                 continue;
 
-            if (strcmp(type, "motion") == 0)
+            // Services of a device (reachability, temperature, ...) are matched by their owner.
+            const char* ownerRid = item["owner"]["rid"] | "";
+            auto addServiceUpdate = [&](HueGatewayEventSensorUpdate::Type serviceType, float value)
+            {
+                if (ownerRid[0] == '\0')
+                    return;
+                HueGatewayEventSensorUpdate& su = sensorUpdates[sensorCount++];
+                su.type = serviceType;
+                su.resourceId = String(ownerRid);
+                su.value = value;
+            };
+
+            if (strcmp(type, "zigbee_connectivity") == 0)
+            {
+                const char* status = item["status"] | "";
+                if (status[0] != '\0')
+                    addServiceUpdate(HueGatewayEventSensorUpdate::Type::Reachable, strcmp(status, "connected") == 0 ? 1.0f : 0.0f);
+            }
+            else if (strcmp(type, "temperature") == 0)
+            {
+                JsonVariantConst v = item["temperature"]["temperature"];
+                if (!v.isNull())
+                    addServiceUpdate(HueGatewayEventSensorUpdate::Type::Temperature, v.as<float>());
+            }
+            else if (strcmp(type, "light_level") == 0)
+            {
+                JsonVariantConst v = item["light"]["light_level"];
+                if (!v.isNull())
+                    addServiceUpdate(HueGatewayEventSensorUpdate::Type::LightLevel, hueLightLevelToLux(v.as<int32_t>()));
+            }
+            else if (strcmp(type, "device_power") == 0)
+            {
+                JsonVariantConst v = item["power_state"]["battery_level"];
+                if (!v.isNull())
+                    addServiceUpdate(HueGatewayEventSensorUpdate::Type::Battery, v.as<float>());
+            }
+            else if (strcmp(type, "tamper") == 0)
+            {
+                const char* s = item["tamper_reports"][0]["state"] | "";
+                if (s[0] != '\0')
+                    addServiceUpdate(HueGatewayEventSensorUpdate::Type::Tamper, strcmp(s, "tampered") == 0 ? 1.0f : 0.0f);
+            }
+            else if (strcmp(type, "motion") == 0)
             {
                 JsonVariantConst motionVar = item["motion"]["motion"];
                 if (!motionVar.isNull())

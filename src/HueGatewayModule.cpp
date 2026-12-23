@@ -46,6 +46,11 @@ static constexpr unsigned long kFastTrackFirstDelayMs = 200UL;
 static constexpr unsigned long kFastTrackSecondDelayMs = 300UL;
 static constexpr unsigned long kFastTrackCooldownMs = 800UL;
 static constexpr uint8_t kFastTrackChecksPerCommand = 2;
+// Plugs and sensors: first read after setup, one channel after the other, and the
+// wait before a failed read is repeated.
+static constexpr unsigned long kInitialReadDelayMs = 1000UL;
+static constexpr unsigned long kInitialReadSpacingMs = 500UL;
+static constexpr unsigned long kInitialReadRetryMs = 30000UL;
 // Room/zone (grouped_light): read the state once after the fade has ended, see
 // _channelGroupSettleMs. Margin after the configured fade for the bridge to report
 // the member lights' final state; settle time after a change from outside (Hue app).
@@ -3780,6 +3785,25 @@ void HueGatewayModule::setupDevices()
         // damit HueLive den echten Lampenzustand zeigt (z.B. nach ETS-Download).
         memset(_channelLastPollMs, 0, sizeof(_channelLastPollMs));
     }
+
+    // The EventStream only reports changes. Read plugs and sensors once, so their KOs
+    // have a value and answer read requests before anything changes.
+    unsigned long initialReadMs = millis() + kInitialReadDelayMs;
+    for (uint8_t ch = 0; ch < maxChannels; ch++)
+    {
+        if (_devices[ch] == nullptr)
+        {
+            continue;
+        }
+        const PT_HUEChannelType type = _devices[ch]->deviceType();
+        if ((type == PT_HUEChannelType::Bewegungsmelder || type == PT_HUEChannelType::Kontaktsensor || type == PT_HUEChannelType::Steckdose)
+            && receivesHueStatus(ch))
+        {
+            _channelFastTrackRemaining[ch] = 1;
+            _channelFastTrackNextMs[ch] = initialReadMs;
+            initialReadMs += kInitialReadSpacingMs;
+        }
+    }
     
     Serial.printf("[HueGatewayModule] Initialized %d lights\n", _lightCount);
     {
@@ -4028,6 +4052,19 @@ void HueGatewayModule::checkConnection()
     }
 }
 
+bool HueGatewayModule::receivesHueStatus(uint8_t channelIndex) const
+{
+    // Sensors and contacts only ever send Hue -> KNX; the ETS shows no sync direction for them.
+    const PT_HUEChannelType type = channelType(channelIndex);
+    if (type == PT_HUEChannelType::Bewegungsmelder || type == PT_HUEChannelType::Kontaktsensor)
+    {
+        return true;
+    }
+
+    uint8_t _channelIndex = channelIndex;
+    return ParamHUE_CHSyncDir != 0;
+}
+
 void HueGatewayModule::refreshLightStatus(bool fastTrackOnly)
 {
     static bool sPollingModeMarkerLogged = false;
@@ -4075,12 +4112,7 @@ void HueGatewayModule::refreshLightStatus(bool fastTrackOnly)
         }
 
         uint8_t _channelIndex = static_cast<uint8_t>(i);
-        uint8_t syncDir = ParamHUE_CHSyncDir;
-        if (syncDir > 2)
-        {
-            syncDir = 2;
-        }
-        if (!(syncDir == 1 || syncDir == 2))
+        if (!receivesHueStatus(i))
         {
             continue;
         }
@@ -4315,12 +4347,7 @@ void HueGatewayModule::refreshLightStatus(bool fastTrackOnly)
                             (now >= _channelFastTrackNextMs[i]);
 
         uint8_t _channelIndex = static_cast<uint8_t>(i);
-        uint8_t syncDir = ParamHUE_CHSyncDir;
-        if (syncDir > 2)
-        {
-            syncDir = 2;
-        }
-        if (!(syncDir == 1 || syncDir == 2))
+        if (!receivesHueStatus(i))
         {
             continue;
         }
@@ -4441,38 +4468,64 @@ void HueGatewayModule::refreshLightStatus(bool fastTrackOnly)
         if (_devices[i] != nullptr && lightAt(i) == nullptr)
         {
             const PT_HUEChannelType type = channelType(i);
+            bool readOk = false;
             if (type == PT_HUEChannelType::Bewegungsmelder)
             {
+                auto* sensor = static_cast<HueGatewaySensor*>(_devices[i]);
                 HueGatewayMotionState ms;
-                if (_client->getMotionState(_devices[i]->getResourceId(), ms))
+                if (_client->getMotionState(sensor->getMotionRid(), ms))
                 {
-                    static_cast<HueGatewaySensor*>(_devices[i])->updateFromState(ms);
-                    _lastChannelSyncOkMs = now;
+                    sensor->updateFromState(ms);
+                    readOk = true;
                 }
             }
             else if (type == PT_HUEChannelType::Kontaktsensor)
             {
+                auto* contact = static_cast<HueGatewayContact*>(_devices[i]);
                 HueGatewayContactState cs;
-                if (_client->getContactState(_devices[i]->getResourceId(), cs))
+                if (_client->getContactState(contact->getContactRid(), cs))
                 {
-                    static_cast<HueGatewayContact*>(_devices[i])->updateFromState(cs);
-                    _lastChannelSyncOkMs = now;
+                    contact->updateFromState(cs);
+                    readOk = true;
                 }
             }
             else if (type == PT_HUEChannelType::Steckdose)  // via Licht-Snapshot
             {
+                auto* plug = static_cast<HueGatewayPlug*>(_devices[i]);
                 for (int j = 0; j < count; j++)
                 {
-                    if (lightSnapshot[j].id == _devices[i]->getResourceId())
+                    if (lightSnapshot[j].id == plug->getResourceId())
                     {
-                        static_cast<HueGatewayPlug*>(_devices[i])->updateFromHue(lightSnapshot[j].on, lightSnapshot[j].reachable);
-                        _lastChannelSyncOkMs = now;
+                        plug->setOwnerRid(lightSnapshot[j].ownerRid);
+                        plug->updateFromHue(lightSnapshot[j].on);
+                        bool reachable = false;
+                        if (_client->fetchZigbeeReachableByOwner(plug->getOwnerRid(), reachable))
+                        {
+                            plug->updateReachable(reachable);
+                        }
+                        readOk = true;
 #ifdef OPENKNX_WEBSERVER
                         markChannelDirty(i);
 #endif
                         break;
                     }
                 }
+            }
+            if (readOk)
+            {
+                _lastChannelSyncOkMs = now;
+            }
+
+            // Without this the read stays due and the bridge is polled in every loop.
+            if (fastTrackDue)
+            {
+                if (readOk)
+                {
+                    _channelFastTrackRemaining[i]--;
+                }
+                _channelFastTrackNextMs[i] = (_channelFastTrackRemaining[i] == 0)
+                    ? 0
+                    : now + (readOk ? kFastTrackSecondDelayMs : kInitialReadRetryMs);
             }
         }
 
@@ -5774,6 +5827,25 @@ void HueGatewayModule::applyEventStreamUpdates(const HueGatewayEventLightUpdate*
         }
 
         bool applied = false;
+
+        // Plugs are light resources on the bridge.
+        for (int i = 0; i < MAX_LIGHTS && !updates[u].isGroupedResource; i++)
+        {
+            HueGatewayPlug* plug = plugAt(i);
+            if (plug == nullptr || !plug->matchesEventRid(updates[u].lightId))
+            {
+                continue;
+            }
+            applied = true;
+            if (updates[u].hasOn && receivesHueStatus(i))
+            {
+                plug->updateFromHue(updates[u].on);
+#ifdef OPENKNX_WEBSERVER
+                markChannelDirty(i);
+#endif
+            }
+        }
+
         for (int i = 0; i < MAX_LIGHTS; i++)
         {
             HueGatewayLight* light = lightAt(i);
@@ -5964,6 +6036,23 @@ void HueGatewayModule::applyEventStreamDeviceUpdates(const HueGatewayEventSensor
     for (int u = 0; u < updateCount; u++)
     {
         const HueGatewayEventSensorUpdate& upd = updates[u];
+
+        // Device services arrive for every device on the bridge, so one without a channel is normal.
+        if (upd.type >= HueGatewayEventSensorUpdate::Type::Reachable)
+        {
+            for (int i = 0; i < MAX_LIGHTS; i++)
+            {
+                if (_devices[i] != nullptr && _devices[i]->getOwnerRid().equalsIgnoreCase(upd.resourceId) && receivesHueStatus(i))
+                {
+                    _devices[i]->applyServiceUpdate(upd);
+#ifdef OPENKNX_WEBSERVER
+                    markChannelDirty(i);
+#endif
+                }
+            }
+            continue;
+        }
+
         bool matched = false;
         for (int i = 0; i < MAX_LIGHTS; i++)
         {

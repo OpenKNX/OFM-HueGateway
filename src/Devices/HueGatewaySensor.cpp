@@ -20,13 +20,13 @@ void HueGatewaySensor::sendOptionalKosToKnx()
 
     // valueCompare(): these run per poll cycle, so value() would repeat an unchanged
     // temperature, lux or battery level on the bus indefinitely.
-    if (_optReachable && _koReachable > 0)
+    if (_optReachable && _koReachable > 0 && _reachableKnown)
         knx.getGroupObject(_koReachable).valueCompare(_reachable, Dpt(1, 2));
 
     if (_optTemp && _koTemp > 0 && !isnan(_temperature))
         knx.getGroupObject(_koTemp).valueCompare(_temperature, Dpt(9, 1));
 
-    if (_optLux && _koLux > 0 && _lightLevelLux > 0.0f)
+    if (_optLux && _koLux > 0 && !isnan(_lightLevelLux))
         knx.getGroupObject(_koLux).valueCompare(_lightLevelLux, Dpt(9, 4));
 
     if (_optBattery && _koBattery > 0 && _batteryPercent != 255)

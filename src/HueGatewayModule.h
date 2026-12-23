@@ -308,6 +308,7 @@ private:
     void setupHCL();
     void processBehaviorInstanceAutoDelete();
     void checkConnection();
+    bool receivesHueStatus(uint8_t channelIndex) const;
     void refreshLightStatus(bool fastTrackOnly = false);
     void applyEventStreamUpdates(const HueGatewayEventLightUpdate* updates, int updateCount);
     void applyEventStreamDeviceUpdates(const HueGatewayEventSensorUpdate* updates, int updateCount);

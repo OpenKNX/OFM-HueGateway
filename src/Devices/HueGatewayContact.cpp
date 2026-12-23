@@ -22,7 +22,7 @@ void HueGatewayContact::sendOptionalKosToKnx()
     // battery level or tamper state on the bus indefinitely.
 
     // KO3: Sabotage (DPST-1-1)
-    if (_optTamper && _koTamper > 0)
+    if (_optTamper && _koTamper > 0 && _tamperKnown)
         knx.getGroupObject(_koTamper).valueCompare(_tampered, Dpt(1, 1));
 
     // KO4: Batterie (DPST-5-1)
@@ -30,6 +30,6 @@ void HueGatewayContact::sendOptionalKosToKnx()
         knx.getGroupObject(_koBattery).valueCompare(_batteryPercent, Dpt(5, 1));
 
     // KO9: Erreichbar (DPST-1-2)
-    if (_optReachable && _koReachable > 0)
+    if (_optReachable && _koReachable > 0 && _reachableKnown)
         knx.getGroupObject(_koReachable).valueCompare(_reachable, Dpt(1, 2));
 }

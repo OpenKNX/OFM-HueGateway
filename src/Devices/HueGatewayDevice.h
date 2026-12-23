@@ -5,6 +5,7 @@
 
 // Forward declaration — avoid pulling OpenKNX headers into device headers
 class GroupObject;
+struct HueGatewayEventSensorUpdate;
 
 /**
  * @brief Abstract base class for all Hue device channel abstractions.
@@ -72,6 +73,12 @@ public:
     {
         return getResourceId().equalsIgnoreCase(rid);
     }
+
+    /** RID of the Hue device that owns this channel's resource; empty if not known. */
+    virtual String getOwnerRid() const { return String(""); }
+
+    /** Applies an update of a device service (reachability, temperature, battery, ...). */
+    virtual void applyServiceUpdate(const HueGatewayEventSensorUpdate& update) {}
 
     /** True when this channel targets a grouped resource (room/zone). */
     virtual bool isGroupedTarget() const { return false; }

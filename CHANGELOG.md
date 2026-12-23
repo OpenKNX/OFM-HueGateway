@@ -2,6 +2,14 @@
 
 Alle wesentlichen Änderungen an diesem Projekt werden in dieser Datei dokumentiert.
 
+## [Unveröffentlicht]
+
+### Behoben
+- **Bewegungsmelder und Kontaktsensoren meldeten nur Bewegung bzw. Kontakt.** Helligkeit, Temperatur, Batterie, Erreichbarkeit und Sabotage wurden nur ohne Eventstream abgefragt, und auch dann mit der Geräte-ID statt der ID des Sensors. Das Gateway liest sie jetzt nach dem Start einmal und übernimmt danach die Meldungen aus dem Eventstream. Die Abfrage funktioniert auch bei vielen Geräten an der Bridge, und 0 Lux wird gemeldet.
+- **Steckdosen, Bewegungsmelder und Kontaktsensoren beantworteten Leseanforderungen erst nach der ersten Änderung.** Der Zustand wird jetzt nach dem Start gelesen. Bei Steckdosen geht er nur auf „Status Schalten"; das KO „Schalten" sendet beim Start nicht.
+- **Steckdosen: Dauerabfrage der Bridge nach dem ersten Schaltbefehl.** Das Nachlesen nach einem Befehl wurde bei Steckdosen nie beendet. Änderungen von außen (z. B. Hue-App) kommen jetzt über den Eventstream.
+- **Steckdosen: „Gerät erreichbar" war immer 1.** Der Wert kommt jetzt aus dem Zigbee-Status der Bridge.
+
 ## [0.11.0] - 2026-11-27 — Dauerhafte Verbindung zur Bridge und gemerkte Helligkeit
 
 ### Hinzugefügt
