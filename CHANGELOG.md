@@ -9,6 +9,7 @@ Alle wesentlichen Änderungen an diesem Projekt werden in dieser Datei dokumenti
 - **Steckdosen, Bewegungsmelder und Kontaktsensoren beantworteten Leseanforderungen erst nach der ersten Änderung.** Der Zustand wird jetzt nach dem Start gelesen. Bei Steckdosen geht er nur auf „Status Schalten"; das KO „Schalten" sendet beim Start nicht.
 - **Steckdosen: Dauerabfrage der Bridge nach dem ersten Schaltbefehl.** Das Nachlesen nach einem Befehl wurde bei Steckdosen nie beendet. Änderungen von außen (z. B. Hue-App) kommen jetzt über den Eventstream.
 - **Steckdosen: „Gerät erreichbar" war immer 1.** Der Wert kommt jetzt aus dem Zigbee-Status der Bridge.
+- **Status auf KNX konnte nach einer Unterbrechung zur Bridge veraltet bleiben.** Der Eventstream meldet Änderungen während der Unterbrechung nicht nach. Das Gateway liest jetzt alle Kanäle einmal, sobald der Eventstream verbunden ist (nach dem Start und nach jeder Neuverbindung), und sendet nur geänderte Werte.
 
 ## [0.11.0] - 2026-11-27 — Dauerhafte Verbindung zur Bridge und gemerkte Helligkeit
 

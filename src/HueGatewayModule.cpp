@@ -46,11 +46,12 @@ static constexpr unsigned long kFastTrackFirstDelayMs = 200UL;
 static constexpr unsigned long kFastTrackSecondDelayMs = 300UL;
 static constexpr unsigned long kFastTrackCooldownMs = 800UL;
 static constexpr uint8_t kFastTrackChecksPerCommand = 2;
-// Plugs and sensors: first read after setup, one channel after the other, and the
-// wait before a failed read is repeated.
+// Status reads after setup and after the EventStream connected (scheduleStatusReads):
+// first delay, spacing, and the wait before a failed read is repeated.
 static constexpr unsigned long kInitialReadDelayMs = 1000UL;
 static constexpr unsigned long kInitialReadSpacingMs = 500UL;
 static constexpr unsigned long kInitialReadRetryMs = 30000UL;
+static constexpr uint8_t kMaxChannelsPerTick = 5;
 // Room/zone (grouped_light): read the state once after the fade has ended, see
 // _channelGroupSettleMs. Margin after the configured fade for the bridge to report
 // the member lights' final state; settle time after a change from outside (Hue app).
@@ -1473,6 +1474,16 @@ void HueGatewayModule::loop()
             }
         }
     }
+
+    // Changes while the EventStream was down are not reported later, so read all
+    // channels once whenever it has connected. Only changed values go to KNX.
+    static bool eventStreamWasConnected = false;
+    const bool eventStreamConnected = _client && _client->isEventStreamConnected();
+    if (eventStreamConnected && !eventStreamWasConnected)
+    {
+        scheduleStatusReads(true);
+    }
+    eventStreamWasConnected = eventStreamConnected;
 
     // While the EventStream is the active sync path it only delivers partial
     // events: an on=true event after a plain switch-on (where the gateway sent
@@ -3788,22 +3799,7 @@ void HueGatewayModule::setupDevices()
 
     // The EventStream only reports changes. Read plugs and sensors once, so their KOs
     // have a value and answer read requests before anything changes.
-    unsigned long initialReadMs = millis() + kInitialReadDelayMs;
-    for (uint8_t ch = 0; ch < maxChannels; ch++)
-    {
-        if (_devices[ch] == nullptr)
-        {
-            continue;
-        }
-        const PT_HUEChannelType type = _devices[ch]->deviceType();
-        if ((type == PT_HUEChannelType::Bewegungsmelder || type == PT_HUEChannelType::Kontaktsensor || type == PT_HUEChannelType::Steckdose)
-            && receivesHueStatus(ch))
-        {
-            _channelFastTrackRemaining[ch] = 1;
-            _channelFastTrackNextMs[ch] = initialReadMs;
-            initialReadMs += kInitialReadSpacingMs;
-        }
-    }
+    scheduleStatusReads(false);
     
     Serial.printf("[HueGatewayModule] Initialized %d lights\n", _lightCount);
     {
@@ -4065,6 +4061,43 @@ bool HueGatewayModule::receivesHueStatus(uint8_t channelIndex) const
     return ParamHUE_CHSyncDir != 0;
 }
 
+void HueGatewayModule::scheduleStatusReads(bool includeLights)
+{
+    unsigned long readMs = millis() + kInitialReadDelayMs;
+    uint8_t lightsInBatch = 0;
+    for (uint8_t ch = 0; ch < MAX_LIGHTS; ch++)
+    {
+        if (_devices[ch] == nullptr || !receivesHueStatus(ch))
+        {
+            continue;
+        }
+
+        const PT_HUEChannelType type = _devices[ch]->deviceType();
+        if (lightAt(ch) != nullptr)
+        {
+            // A read that is already pending (command, room/zone still fading) is enough.
+            if (!includeLights || _channelFastTrackRemaining[ch] > 0)
+            {
+                continue;
+            }
+            _channelFastTrackRemaining[ch] = 1;
+            _channelFastTrackNextMs[ch] = readMs;
+            // One request returns all lights, so read as many as one pass handles.
+            if (++lightsInBatch >= kMaxChannelsPerTick)
+            {
+                lightsInBatch = 0;
+                readMs += kInitialReadSpacingMs;
+            }
+        }
+        else if (type == PT_HUEChannelType::Bewegungsmelder || type == PT_HUEChannelType::Kontaktsensor || type == PT_HUEChannelType::Steckdose)
+        {
+            _channelFastTrackRemaining[ch] = 1;
+            _channelFastTrackNextMs[ch] = readMs;
+            readMs += kInitialReadSpacingMs;
+        }
+    }
+}
+
 void HueGatewayModule::refreshLightStatus(bool fastTrackOnly)
 {
     static bool sPollingModeMarkerLogged = false;
@@ -4324,7 +4357,6 @@ void HueGatewayModule::refreshLightStatus(bool fastTrackOnly)
         updateStatus(BridgeStatus::CONNECTED);
     }
 
-    static constexpr uint8_t kMaxChannelsPerTick = 5;
     uint8_t processedThisTick = 0;
     uint8_t lastProcessedIndex = _pollCursor;
 
@@ -4378,6 +4410,7 @@ void HueGatewayModule::refreshLightStatus(bool fastTrackOnly)
         HueGatewayLightState* channelSnapshot = _devices[i]->isGroupedTarget() ? groupedSnapshot : lightSnapshot;
         int channelSnapshotCount = _devices[i]->isGroupedTarget() ? groupedCount : count;
 
+        bool lightRead = false;
         for (int j = 0; j < channelSnapshotCount; j++)
         {
             HueGatewayLight* lightI = lightAt(i);
@@ -4389,6 +4422,7 @@ void HueGatewayModule::refreshLightStatus(bool fastTrackOnly)
                     break;
                 }
 
+                lightRead = true;
                 uint8_t brightness = channelSnapshot[j].brightness;
 
                 // Room or zone: the bridge reports no usable brightness for the
@@ -4462,6 +4496,13 @@ void HueGatewayModule::refreshLightStatus(bool fastTrackOnly)
                 }
                 break;
             }
+        }
+
+        // Light missing in the reply (e.g. bridge still starting): without the wait the
+        // read stays due and the bridge is polled in every loop.
+        if (fastTrackDue && !lightRead && lightAt(i) != nullptr)
+        {
+            _channelFastTrackNextMs[i] = now + kInitialReadRetryMs;
         }
 
         // ---- Sensor-/Steckdosen-Polling (kein Licht-Snapshot) ----
