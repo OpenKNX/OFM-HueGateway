@@ -1,9 +1,11 @@
 #pragma once
 
 #include <Arduino.h>
+#include <knxprod.h>
 
 // Forward declaration — avoid pulling OpenKNX headers into device headers
 class GroupObject;
+struct HueGatewayEventSensorUpdate;
 
 /**
  * @brief Abstract base class for all Hue device channel abstractions.
@@ -13,20 +15,20 @@ class GroupObject;
  * lifecycle (loop, sendStatusToKnx) and uses deviceType() to decide
  * which concrete cast is safe for type-specific operations.
  *
- * Device type values:
- *   0 = Licht          (HueGatewayLight)
- *   1 = Bewegungsmelder (HueGatewaySensor)
- *   2 = Taster/Schalter (HueGatewayButton)
- *   3 = Kontaktsensor  (HueGatewayContact)
- *   4 = Steckdose      (HueGatewayPlug)
+ * Device type values (PT_HUEChannelType):
+ *   Licht           (HueGatewayLight)
+ *   Bewegungsmelder (HueGatewaySensor)
+ *   Taster          (HueGatewayButton)
+ *   Kontaktsensor   (HueGatewayContact)
+ *   Steckdose       (HueGatewayPlug)
  */
 class HueGatewayDevice
 {
 public:
     virtual ~HueGatewayDevice() = default;
 
-    /** Returns the device type discriminator (0-4). */
-    virtual uint8_t deviceType() const = 0;
+    /** Returns the device type discriminator. */
+    virtual PT_HUEChannelType deviceType() const = 0;
 
     /**
      * @brief Periodic loop — called every module loop cycle.
@@ -72,6 +74,12 @@ public:
         return getResourceId().equalsIgnoreCase(rid);
     }
 
+    /** RID of the Hue device that owns this channel's resource; empty if not known. */
+    virtual String getOwnerRid() const { return String(""); }
+
+    /** Applies an update of a device service (reachability, temperature, battery, ...). */
+    virtual void applyServiceUpdate(const HueGatewayEventSensorUpdate& update) {}
+
     /** True when this channel targets a grouped resource (room/zone). */
     virtual bool isGroupedTarget() const { return false; }
 
@@ -93,7 +101,7 @@ public:
     virtual uint8_t getSwitchOffTransitionSec() const { return 0; }
 
     // ----------------------------------------------------------------
-    // Light state accessors — only valid for deviceType()==0
+    // Light state accessors — only valid for deviceType() == PT_HUEChannelType::Licht
     // ----------------------------------------------------------------
     virtual bool isOn() const { return false; }
     virtual uint8_t getBrightness() const { return 0; }

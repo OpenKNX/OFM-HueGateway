@@ -19,8 +19,11 @@ public:
         : _resourceId(resourceId)
         , _name(name)
         , _contactOpen(false)
+        , _contactKnown(false)
         , _reachable(false)
+        , _reachableKnown(false)
         , _tampered(false)
+        , _tamperKnown(false)
         , _batteryPercent(255)
         , _koContactStatus(0)
         , _optTamper(false),    _koTamper(0)
@@ -29,7 +32,7 @@ public:
         , _initialized(false)
     {}
 
-    uint8_t deviceType() const override { return 3; }
+    PT_HUEChannelType deviceType() const override { return PT_HUEChannelType::Kontaktsensor; }
 
     String getResourceId() const override { return _resourceId; }
     String getName() const override { return _name; }
@@ -60,6 +63,11 @@ public:
     /** Sets the contact service RID (for SSE event matching). */
     void setContactServiceRid(const String& rid) { _contactServiceRid = rid; }
 
+    /** RID to read the contact state with (the configured ID is usually the device RID). */
+    String getContactRid() const { return _contactServiceRid.length() > 0 ? _contactServiceRid : _resourceId; }
+
+    String getOwnerRid() const override { return _ownerRid.length() > 0 ? _ownerRid : _resourceId; }
+
     /** Returns true if the given SSE resource ID matches this sensor. */
     bool matchesServiceRid(const String& rid) const
     {
@@ -75,32 +83,54 @@ public:
      */
     void updateContactOnly(bool contactOpen)
     {
-        const bool changed = (_contactOpen != contactOpen);
+        const bool changed = !_contactKnown || (_contactOpen != contactOpen);
         _contactOpen = contactOpen;
+        _contactKnown = true;
         if (changed && _initialized)
             sendStatusToKnx();
     }
 
     /**
-     * @brief Updates state from Hue polling and sends changed values to KNX.
+     * @brief Updates state from a bridge read and sends changed values to KNX.
+     * Values the bridge did not deliver keep their last state.
      */
     void updateFromState(const HueGatewayContactState& s)
     {
         if (!_initialized) return;
-        const bool contactChanged   = (_contactOpen != s.contactOpen);
-        const bool reachableChanged = (_reachable   != s.reachable);
-        const bool tamperedChanged  = (_tampered    != s.tampered);
-        const bool batteryChanged   = (_batteryPercent != s.batteryPercent);
+        _ownerRid = s.ownerRid;
+        updateContactOnly(s.contactOpen);
+        if (s.reachableKnown)
+        {
+            _reachable = s.reachable;
+            _reachableKnown = true;
+        }
+        if (s.tamperKnown)
+        {
+            _tampered = s.tampered;
+            _tamperKnown = true;
+        }
+        if (s.batteryPercent != 255)
+            _batteryPercent = s.batteryPercent;
+        sendOptionalKosToKnx();
+    }
 
-        _contactOpen    = s.contactOpen;
-        _reachable      = s.reachable;
-        _tampered       = s.tampered;
-        _batteryPercent = s.batteryPercent;
-
-        if (contactChanged)
-            sendStatusToKnx();
-        if (reachableChanged || tamperedChanged || batteryChanged)
-            sendOptionalKosToKnx();
+    void applyServiceUpdate(const HueGatewayEventSensorUpdate& update) override
+    {
+        using Type = HueGatewayEventSensorUpdate::Type;
+        switch (update.type)
+        {
+            case Type::Reachable:
+                _reachable = (update.value != 0.0f);
+                _reachableKnown = true;
+                break;
+            case Type::Tamper:
+                _tampered = (update.value != 0.0f);
+                _tamperKnown = true;
+                break;
+            case Type::Battery: _batteryPercent = static_cast<uint8_t>(update.value); break;
+            default: return;
+        }
+        sendOptionalKosToKnx();
     }
 
     void sendStatusToKnx() override;
@@ -110,9 +140,13 @@ private:
     String _resourceId;
     String _name;
     String _contactServiceRid;  // contact_sensor service RID for SSE matching
+    String _ownerRid;           // device RID, for service events
     bool _contactOpen;
+    bool _contactKnown;         // false until the first value from the bridge
     bool _reachable;
+    bool _reachableKnown;
     bool _tampered;
+    bool _tamperKnown;
     uint8_t _batteryPercent;
     uint16_t _koContactStatus;
     bool _optTamper;    uint16_t _koTamper;

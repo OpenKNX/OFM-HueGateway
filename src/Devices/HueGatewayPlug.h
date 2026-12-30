@@ -25,7 +25,9 @@ public:
         , _name(name)
         , _client(client)
         , _on(false)
+        , _onKnown(false)
         , _reachable(false)
+        , _reachableKnown(false)
         , _koSwitch(0)
         , _koStatusSwitch(0)
         , _optReachable(false)
@@ -33,7 +35,7 @@ public:
         , _initialized(false)
     {}
 
-    uint8_t deviceType() const override { return 4; }
+    PT_HUEChannelType deviceType() const override { return PT_HUEChannelType::Steckdose; }
 
     String getResourceId() const override { return _resourceId; }
     String getName() const override { return _name; }
@@ -57,17 +59,15 @@ public:
         _initialized     = true;
     }
 
-    /**
-     * @brief Updates state from Hue polling/event and sends to KNX if changed.
-     */
-    void updateFromHue(bool on, bool reachable)
-    {
-        const bool changed = (_on != on || _reachable != reachable);
-        _on = on;
-        _reachable = reachable;
-        if (changed)
-            sendStatusToKnx();
-    }
+    void setOwnerRid(const String& rid) { _ownerRid = rid; }
+    String getOwnerRid() const override { return _ownerRid; }
+
+    /** Updates the switch state from Hue polling/event and sends it to KNX if changed. */
+    void updateFromHue(bool on);
+
+    /** Updates the reachability and sends it to KNX if changed. */
+    void updateReachable(bool reachable);
+    void applyServiceUpdate(const HueGatewayEventSensorUpdate& update) override;
 
     void sendStatusToKnx() override;
     bool processKoInput(uint8_t koType, GroupObject& ko) override;
@@ -84,8 +84,11 @@ private:
     String _resourceId;
     String _name;
     HueGatewayClient* _client;
+    String _ownerRid;       // device RID, for reachability
     bool _on;
+    bool _onKnown;          // false until the first value from the bridge
     bool _reachable;
+    bool _reachableKnown;
     uint16_t _koSwitch;
     uint16_t _koStatusSwitch;
     bool _optReachable;

@@ -4,12 +4,14 @@
 #include <memory>
 #include <math.h>
 #include <esp_heap_caps.h>
+#include <mbedtls/platform.h>
 #include "OpenKNX.h"
 
 namespace
 {
 static constexpr size_t kMaxEventLineChars = 4096U;
 static constexpr size_t kMaxEventPayloadChars = 8192U;
+static constexpr size_t kServiceListDocSize = 16384U;
 #if defined(DEVICE_REG1_LAN_TP_BASE) || defined(DEVICE_DEV_REG1_LAN_TP_Base_V00_11)
 static constexpr uint32_t kTlsMinInternalFreeBytes = 46000U;
 static constexpr uint32_t kTlsMinInternalLargestBlockBytes = 32000U;
@@ -18,6 +20,53 @@ static constexpr uint32_t kTlsMinInternalFreeBytes = 70000U;
 static constexpr uint32_t kTlsMinInternalLargestBlockBytes = 50000U;
 #endif
 static constexpr unsigned long kLightLocationCacheMs = 300000UL;
+
+// mbedTLS takes its session buffers -- two content buffers plus state, tens of KB
+// per context -- from internal RAM. That budget fits exactly one context on this
+// hardware, which is why the EventStream and a command connection could not be up
+// at the same time. With PSRAM present the buffers can live there instead.
+void* tlsPsramCalloc(size_t count, size_t size)
+{
+    void* ptr = heap_caps_calloc(count, size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (ptr == nullptr) ptr = calloc(count, size); // PSRAM exhausted: internal RAM still works
+    return ptr;
+}
+
+void tlsPsramFree(void* ptr)
+{
+    free(ptr); // frees both regions
+}
+
+// True once mbedTLS takes its buffers from PSRAM; only then may an idle command
+// connection stay open (see loopKeepAlive()).
+static bool sTlsBuffersInPsram = false;
+
+void installPsramTlsAllocatorOnce()
+{
+    static bool attempted = false;
+    if (attempted) return;
+    attempted = true;
+
+    const unsigned internalBefore = static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+
+    if (!psramFound())
+    {
+        logInfo("HueGatewayClient", "TLS allocator: internal RAM (no PSRAM found, internalFree=%u)", internalBefore);
+        return;
+    }
+
+    if (mbedtls_platform_set_calloc_free(tlsPsramCalloc, tlsPsramFree) != 0)
+    {
+        logError("HueGatewayClient", "TLS allocator: switch to PSRAM refused, staying on internal RAM");
+        return;
+    }
+
+    sTlsBuffersInPsram = true;
+    logInfo("HueGatewayClient", "TLS allocator: PSRAM (psramFree=%u internalFree=%u internalLargest=%u)",
+            static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)),
+            internalBefore,
+            static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)));
+}
 
 bool isHttpSuccessStatus(int statusCode)
 {
@@ -33,6 +82,7 @@ bool hasTlsInternalHeadroom()
 
 void logHeapStats(const char* phase)
 {
+#ifdef OPENKNX_DEBUG
     const uint32_t freeHeap = ESP.getFreeHeap();
     const uint32_t minFreeHeap = ESP.getMinFreeHeap();
     const size_t free8Bit = heap_caps_get_free_size(MALLOC_CAP_8BIT);
@@ -52,6 +102,9 @@ void logHeapStats(const char* phase)
              static_cast<unsigned>(freeInternal),
              static_cast<unsigned>(largestInternal),
              static_cast<unsigned long>(fragPercent));
+#else
+    (void)phase;
+#endif
 }
 
 bool extractResourceRef(JsonVariantConst refVar, String& outRid, String& outType)
@@ -125,6 +178,11 @@ HueGatewayClient::HueGatewayClient()
     , _eventAutoRestartEnabled(true)
     , _behaviorInstanceEventPending(false)
     , _diagStats{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, "", ""}
+    , _eventConnectPending(false)
+    , _eventConnectDone(false)
+    , _eventConnectOk(false)
+    , _eventConnectAbort(false)
+    , _eventConnectTask(nullptr)
 {
 }
 
@@ -142,6 +200,9 @@ bool HueGatewayClient::begin(const String& bridgeIP, const String& appKey)
         return false;
     }
     
+    // Before the first TLS context is built: move mbedTLS off the internal heap.
+    installPsramTlsAllocatorOnce();
+
     _bridgeIP = bridgeIP;
     _appKey = appKey;
     _initialized = true;
@@ -313,6 +374,7 @@ int HueGatewayClient::getLights(HueGatewayLightState* lights, int maxLights, boo
         lights[count].name = light["metadata"]["name"].as<String>();
         lights[count].on = light["on"]["on"].as<bool>();
         String ownerRid = light["owner"]["rid"].as<String>();
+        lights[count].ownerRid = ownerRid;
 
         float brightnessPct = light["dimming"]["brightness"].as<float>();
         lights[count].brightness = static_cast<uint8_t>(roundf(brightnessPct * 2.54f));
@@ -401,6 +463,8 @@ int HueGatewayClient::getGroupedLights(HueGatewayLightState* groupedLights, int 
     JsonObject groupedFilterData = groupedFilterRoot["data"][0].to<JsonObject>();
     groupedFilterData["id"] = true;
     groupedFilterData["metadata"]["name"] = true;
+    groupedFilterData["owner"]["rid"] = true;
+    groupedFilterData["owner"]["rtype"] = true;
     groupedFilterData["on"]["on"] = true;
     groupedFilterData["dimming"]["brightness"] = true;
     groupedFilterData["color_temperature"]["mirek"] = true;
@@ -465,6 +529,22 @@ int HueGatewayClient::getGroupedLights(HueGatewayLightState* groupedLights, int 
         groupedLights[count].zone = "-";
         groupedLights[count].zoneRid = "-";
         groupedLights[count].zoneIdV1 = "-";
+
+        // The room or zone this grouped_light belongs to. Its id is what a light's
+        // roomRid/zoneRid holds, so the group's member lights can be found.
+        const char* ownerRid = item["owner"]["rid"] | "";
+        const char* ownerType = item["owner"]["rtype"] | "";
+        if (ownerRid[0] != '\0')
+        {
+            if (strcmp(ownerType, "room") == 0)
+            {
+                groupedLights[count].roomRid = String(ownerRid);
+            }
+            else if (strcmp(ownerType, "zone") == 0)
+            {
+                groupedLights[count].zoneRid = String(ownerRid);
+            }
+        }
 
         count++;
     }
@@ -997,7 +1077,7 @@ bool HueGatewayClient::setGroupedLightBrightness(const String& groupedLightId, u
     return false;
 }
 
-bool HueGatewayClient::setLightState(const String& lightId, bool on, uint8_t brightness, uint8_t fadeDurationSec)
+bool HueGatewayClient::setLightState(const String& lightId, bool on, uint8_t brightness, uint8_t fadeDurationSec, bool includeOnState)
 {
     if (!_initialized)
         return false;
@@ -1007,8 +1087,14 @@ bool HueGatewayClient::setLightState(const String& lightId, bool on, uint8_t bri
     String endpoint = "/clip/v2/resource/light/" + lightId;
     
     DynamicJsonDocument doc(512);
-    doc["on"]["on"] = on;
-    if (on)
+    if (includeOnState)
+    {
+        doc["on"]["on"] = on;
+    }
+    // Only send a dimming value when we actually have one (>0). Sending
+    // brightness=0 would make the bridge clamp to its minimum (~1%) instead
+    // of keeping its last-known brightness. Omitting the field = keep last value.
+    if (on && brightness > 0)
     {
         doc["dimming"]["brightness"] = brightnessPct;
     }
@@ -1035,7 +1121,7 @@ bool HueGatewayClient::setLightState(const String& lightId, bool on, uint8_t bri
     }
 }
 
-bool HueGatewayClient::setGroupedLightState(const String& groupedLightId, bool on, uint8_t brightness, uint8_t fadeDurationSec)
+bool HueGatewayClient::setGroupedLightState(const String& groupedLightId, bool on, uint8_t brightness, uint8_t fadeDurationSec, bool includeOnState)
 {
     if (!_initialized)
         return false;
@@ -1045,8 +1131,14 @@ bool HueGatewayClient::setGroupedLightState(const String& groupedLightId, bool o
     String endpoint = "/clip/v2/resource/grouped_light/" + groupedLightId;
 
     DynamicJsonDocument doc(512);
-    doc["on"]["on"] = on;
-    if (on)
+    // on:true on a grouped_light switches every member on, so periodic HCL
+    // follow-up must omit it (see HueGatewayLight::loop).
+    if (includeOnState)
+    {
+        doc["on"]["on"] = on;
+    }
+    // See setLightState: omit dimming at brightness=0 to keep last bridge value.
+    if (on && brightness > 0)
     {
         doc["dimming"]["brightness"] = brightnessPct;
     }
@@ -1367,8 +1459,8 @@ int HueGatewayClient::getZoneTargets(HueGatewayTargetInfo* targets, int maxTarge
     return getTargetsForEndpoint("/clip/v2/resource/zone", targets, maxTargets);
 }
 
-bool HueGatewayClient::setLightStateWithColorTemp(const String& lightId, bool on, uint8_t brightness, 
-                                                   uint16_t mirek, uint8_t fadeDurationSec)
+bool HueGatewayClient::setLightStateWithColorTemp(const String& lightId, bool on, uint8_t brightness,
+                                                   uint16_t mirek, uint8_t fadeDurationSec, bool includeOnState)
 {
     if (!_initialized)
         return false;
@@ -1389,10 +1481,16 @@ bool HueGatewayClient::setLightStateWithColorTemp(const String& lightId, bool on
     
     // API v2 structure with on, dimming, color_temperature, and dynamics
     DynamicJsonDocument doc(512);
-    doc["on"]["on"] = on;
+    if (includeOnState)
+    {
+        doc["on"]["on"] = on;
+    }
     if (on)
     {
-        doc["dimming"]["brightness"] = brightnessPct;
+        // Omit dimming at brightness=0 so the bridge keeps its last-known
+        // brightness; still apply the requested color temperature.
+        if (brightness > 0)
+            doc["dimming"]["brightness"] = brightnessPct;
         doc["color_temperature"]["mirek"] = clampedMirek;
     }
     if (fadeDurationSec > 0) {
@@ -1421,7 +1519,8 @@ bool HueGatewayClient::setGroupedLightStateWithColorTemp(const String& groupedLi
                                                           bool on,
                                                           uint8_t brightness,
                                                           uint16_t mirek,
-                                                          uint8_t fadeDurationSec)
+                                                          uint8_t fadeDurationSec,
+                                                          bool includeOnState)
 {
     if (!_initialized)
         return false;
@@ -1436,10 +1535,17 @@ bool HueGatewayClient::setGroupedLightStateWithColorTemp(const String& groupedLi
     String endpoint = "/clip/v2/resource/grouped_light/" + groupedLightId;
 
     DynamicJsonDocument doc(512);
-    doc["on"]["on"] = on;
+    // See setGroupedLightState: on:true would switch every group member on.
+    if (includeOnState)
+    {
+        doc["on"]["on"] = on;
+    }
     if (on)
     {
-        doc["dimming"]["brightness"] = brightnessPct;
+        // Omit dimming at brightness=0 so the bridge keeps its last-known
+        // brightness; still apply the requested color temperature.
+        if (brightness > 0)
+            doc["dimming"]["brightness"] = brightnessPct;
         doc["color_temperature"]["mirek"] = clampedMirek;
     }
     if (fadeDurationSec > 0)
@@ -1526,6 +1632,43 @@ bool HueGatewayClient::setGroupedLightColorTemperature(const String& groupedLigh
 
     logError("HueGatewayClient", "PUT grouped_light color_temperature failed - HTTP %d", statusCode);
     return false;
+}
+
+bool HueGatewayClient::diagRawPut(const char* resourceType, const String& rid, const String& payload)
+{
+    if (!_initialized)
+        return false;
+
+    const String endpoint = String("/clip/v2/resource/") + resourceType + "/" + rid;
+    return isHttpSuccessStatus(httpPut(endpoint, payload));
+}
+
+bool HueGatewayClient::diagReadState(const char* resourceType, const String& rid, bool& on, uint8_t& brightnessPercent)
+{
+    if (!_initialized)
+        return false;
+
+    const String endpoint = String("/clip/v2/resource/") + resourceType + "/" + rid;
+
+    DynamicJsonDocument doc(1024);
+    DynamicJsonDocument filterDoc(256);
+    filterDoc.clear();
+    JsonObject filterRoot = filterDoc.to<JsonObject>();
+    JsonObject filterData = filterRoot["data"][0].to<JsonObject>();
+    filterData["on"]["on"] = true;
+    filterData["dimming"]["brightness"] = true;
+    doc.clear();
+    if (!isHttpSuccessStatus(httpGet(endpoint, doc, &filterDoc)))
+        return false;
+
+    JsonVariantConst item = doc["data"][0];
+    if (item.isNull())
+        return false;
+
+    on = item["on"]["on"] | false;
+    const float pct = item["dimming"]["brightness"] | 0.0f;
+    brightnessPercent = static_cast<uint8_t>(roundf(pct));
+    return true;
 }
 
 bool HueGatewayClient::setLightColor(const String& lightId, float x, float y)
@@ -1834,6 +1977,59 @@ bool HueGatewayClient::pingBridgeApiV2()
     return false;
 }
 
+bool HueGatewayClient::releaseEventStreamForRetry(const char* method, bool eventWasActive)
+{
+    if (!eventWasActive || !_eventAutoRestartEnabled) return false;
+    if (hasTlsInternalHeadroom()) return false;
+
+    logWarning("HueGatewayClient", "Pausing EventStream after failed HTTPS %s (internal TLS headroom low)", method);
+    _http.end();
+    stopEventStream();
+    _secureClient.stop();
+    delay(25);
+    return true;
+}
+
+void HueGatewayClient::loopKeepAlive()
+{
+    if (_lastHttpActivityMs == 0) return;
+    const unsigned long idleMs = millis() - _lastHttpActivityMs;
+
+    if (sTlsBuffersInPsram)
+    {
+        // Keep the command connection open. A cold TLS handshake costs ~900 ms on
+        // this hardware (about 95 ms from a PC, which is why Home Assistant shows no
+        // such delay although aiohttp drops idle connections after 15 s as well), and
+        // it hit the first command after every pause.
+        //
+        // Measured against a Hue bridge (2026-11-26): it closes an idle connection
+        // after 600 s and leaves a used one open (358 requests in 12 min). Refresh at
+        // half of that, so bridges with a shorter idle timeout are covered too. Should
+        // the bridge close it anyway, the retry path reconnects (retry=1 in TIMING).
+        static constexpr unsigned long kHttpKeepAliveMs = 300000UL;
+
+        if (idleMs < kHttpKeepAliveMs) return;
+        pingBridgeApiV2(); // httpGet() marks the activity again, also when it fails
+        return;
+    }
+
+    // Without PSRAM buffers the TLS context occupies internal RAM the EventStream needs to
+    // come up, so the idle connection has to go. 15 s is what aiohttp holds open by
+    // default (BaseConnector: keepalive_timeout = 15.0).
+    static constexpr unsigned long kHttpIdleCloseMs = 15000UL;
+
+    if (idleMs < kHttpIdleCloseMs) return;
+
+    _lastHttpActivityMs = 0;
+    if (!_secureClient.connected()) return;
+
+    _http.end();
+    _secureClient.stop();
+    logInfo("HueGatewayClient", "TIMING idle close (internalFree=%u internalLargest=%u)",
+            static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)),
+            static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)));
+}
+
 bool HueGatewayClient::startEventStream()
 {
     if (!_initialized)
@@ -1851,6 +2047,11 @@ bool HueGatewayClient::startEventStream()
         return true;
     }
 
+    if (_eventConnectPending)
+    {
+        return true;
+    }
+
     if (!hasTlsInternalHeadroom())
     {
         logWarning("HueGatewayClient", "EventStream deferred: insufficient internal TLS headroom (need free>=%lu, largest>=%lu)",
@@ -1863,15 +2064,119 @@ bool HueGatewayClient::startEventStream()
     stopEventStream();
 
     _eventClient.setTimeout(100);
-    logInfo("HueGatewayClient", "EventStream connecting to %s:443", _bridgeIP.c_str());
+    logInfo("HueGatewayClient", "EventStream async connecting to %s:443", _bridgeIP.c_str());
     logHeapStats("before-event-connect");
-    if (!_eventClient.connect(_bridgeIP.c_str(), 443))
+
+    _eventConnectPending = true;
+    _eventConnectDone    = false;
+    _eventConnectOk      = false;
+    _eventConnectAbort   = false;
+
+    BaseType_t result = xTaskCreatePinnedToCore(
+        sEventStreamConnectTask,
+        "hue-esc",
+        kEventConnectStackSize,
+        this,
+        1,
+        &_eventConnectTask,
+        0
+    );
+
+    if (result != pdPASS)
     {
+        _eventConnectPending = false;
+        _eventConnectTask    = nullptr;
         _diagStats.eventConnectFail++;
-        logError("HueGatewayClient", "EventStream connect failed");
-        logHeapStats("event-connect-failed");
+        logError("HueGatewayClient", "EventStream connect task creation failed");
+        logHeapStats("event-connect-task-failed");
         return false;
     }
+
+    return true;
+}
+
+void HueGatewayClient::stopEventStream()
+{
+    if (_eventConnectPending)
+    {
+        _eventConnectAbort = true;
+        const unsigned long waitStart = millis();
+        while (_eventConnectPending && (millis() - waitStart < 2000UL))
+        {
+            vTaskDelay(pdMS_TO_TICKS(5));
+        }
+        if (_eventConnectPending)
+        {
+            logWarning("HueGatewayClient", "EventStream connect task abort timed out");
+            _eventConnectPending = false;
+        }
+    }
+    else
+    {
+        if (_eventClient.connected())
+        {
+            _diagStats.eventStopCount++;
+            logInfo("HueGatewayClient", "EventStream stopping");
+            _eventClient.stop();
+        }
+    }
+
+    _eventConnectDone      = false;
+    _eventStreamConnected  = false;
+    _eventHandshakePending = false;
+    _eventHandshakeStartMs = 0;
+    _eventParseErrorStreak = 0;
+    _eventLineBuffer       = "";
+    _eventDataBuffer       = "";
+}
+
+// Async EventStream connect — FreeRTOS task (runs on Core 0)
+
+void HueGatewayClient::sEventStreamConnectTask(void* param)
+{
+    HueGatewayClient* self = static_cast<HueGatewayClient*>(param);
+
+    bool ok = self->_eventClient.connect(self->_bridgeIP.c_str(), 443);
+
+    if (self->_eventConnectAbort)
+    {
+        if (ok)
+        {
+            self->_eventClient.stop();
+        }
+        ok = false;
+    }
+
+    self->_eventConnectOk      = ok;
+    self->_eventConnectDone    = true;
+    self->_eventConnectPending = false;
+    self->_eventConnectTask    = nullptr;
+    vTaskDelete(nullptr);
+}
+
+void HueGatewayClient::checkEventStreamConnect()
+{
+    if (!_eventConnectDone)
+    {
+        return;
+    }
+
+    _eventConnectDone = false;
+
+    if (_eventConnectAbort)
+    {
+        return;
+    }
+
+    if (!_eventConnectOk)
+    {
+        _diagStats.eventConnectFail++;
+        logError("HueGatewayClient", "Async EventStream connect failed");
+        logHeapStats("event-connect-failed");
+        return;
+    }
+
+    logInfo("HueGatewayClient", "EventStream handshake complete");
 
     _eventClient.printf("GET /eventstream/clip/v2 HTTP/1.1\r\n");
     _eventClient.printf("Host: %s\r\n", _bridgeIP.c_str());
@@ -1881,29 +2186,11 @@ bool HueGatewayClient::startEventStream()
 
     _eventHandshakePending = true;
     _eventHandshakeStartMs = millis();
-    _eventLastDataMs = _eventHandshakeStartMs;
+    _eventLastDataMs       = _eventHandshakeStartMs;
     _eventParseErrorStreak = 0;
-    _eventStreamConnected = false;
-    _eventLineBuffer = "";
-    _eventDataBuffer = "";
-
-    return true;
-}
-
-void HueGatewayClient::stopEventStream()
-{
-    _eventStreamConnected = false;
-    _eventHandshakePending = false;
-    _eventHandshakeStartMs = 0;
-    _eventParseErrorStreak = 0;
-    _eventLineBuffer = "";
-    _eventDataBuffer = "";
-    if (_eventClient.connected())
-    {
-        _diagStats.eventStopCount++;
-        logInfo("HueGatewayClient", "EventStream stopping");
-        _eventClient.stop();
-    }
+    _eventStreamConnected  = false;
+    _eventLineBuffer       = "";
+    _eventDataBuffer       = "";
 }
 
 int HueGatewayClient::pollEventStream(HueGatewayEventLightUpdate* updates, int maxUpdates)
@@ -2243,25 +2530,60 @@ int HueGatewayClient::httpGet(const String& endpoint, JsonDocument& doc, JsonDoc
     _diagStats.lastJsonError = "";
     _diagStats.lastContentLength = -1;
     _http.setTimeout(timeoutMs);
-    const bool eventWasActive = (_eventHandshakePending || _eventStreamConnected) && _eventClient.connected();
-    bool eventPausedForGet = false;
+    const bool eventWasActive = (_eventHandshakePending || _eventStreamConnected || _eventConnectPending);
 
-    if (eventWasActive && _eventAutoRestartEnabled && !hasTlsInternalHeadroom())
-    {
-        logWarning("HueGatewayClient", "Pausing EventStream for HTTPS GET (internal TLS headroom low)");
-        _http.end();
-        stopEventStream();
-        _secureClient.stop();
-        delay(25);
-        eventPausedForGet = true;
-    }
-    
-    _http.useHTTP10(true);
+    // HTTP/1.1 with keep-alive, like httpPut. This used to be HTTP/1.0 so the reply
+    // always carries a Content-Length and can be parsed straight off the socket
+    // instead of being held in RAM as a whole -- but that cost a handshake per poll,
+    // measured at ~820 ms against ~18 ms on an open connection. Should the bridge
+    // answer chunked, getSize() returns -1 and the getString() path below takes over;
+    // writeToStream() reassembles the chunks.
+    const unsigned long timingStartMs = millis();
+    const bool connectionReused = _secureClient.connected();
+
+    _http.useHTTP10(false);
+    _http.setReuse(true);
     _http.begin(_secureClient, url);
     _http.addHeader("hue-application-key", _appKey);
-    
+
     int statusCode = _http.GET();
+
+    uint8_t retryReason = 0; // 1 = stale kept-alive connection, 2 = EventStream released
+    if (statusCode < 0 && connectionReused)
+    {
+        retryReason = 1;
+        _http.end();
+        _secureClient.stop();
+        _http.useHTTP10(false);
+        _http.setReuse(true);
+        _http.begin(_secureClient, url);
+        _http.addHeader("hue-application-key", _appKey);
+        statusCode = _http.GET();
+    }
+    if (statusCode < 0 && releaseEventStreamForRetry("GET", eventWasActive))
+    {
+        retryReason = 2;
+        _http.useHTTP10(false);
+        _http.setReuse(true);
+        _http.begin(_secureClient, url);
+        _http.addHeader("hue-application-key", _appKey);
+        statusCode = _http.GET();
+    }
+
     _diagStats.lastHttpStatusCode = statusCode;
+    // Also mark GET activity: it resets the keep-alive timer, and without PSRAM a
+    // connection a poll opened must fall to the idle close as well.
+    _lastHttpActivityMs = millis();
+
+    logInfo("HueGatewayClient", "TIMING GET %s start=%lu dur=%lums reused=%d retry=%u status=%d internalFree=%u internalLargest=%u",
+            endpoint.c_str(),
+            timingStartMs,
+            millis() - timingStartMs,
+            connectionReused ? 1 : 0,
+            static_cast<unsigned>(retryReason),
+            statusCode,
+            static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)),
+            static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)));
 
     if (statusCode < 0)
     {
@@ -2332,17 +2654,7 @@ int HueGatewayClient::httpGet(const String& endpoint, JsonDocument& doc, JsonDoc
     
     _http.end();
 
-    if (eventPausedForGet)
-    {
-        if (!hasTlsInternalHeadroom())
-        {
-            logWarning("HueGatewayClient", "EventStream restart deferred after HTTP GET (internal TLS headroom)");
-        }
-        else if (!startEventStream())
-        {
-            logError("HueGatewayClient", "EventStream restart after HTTP GET failed");
-        }
-    }
+    // EventStream restart is handled by the module loop via startEventStream()/checkEventStreamConnect().
 
     return statusCode;
 }
@@ -2355,25 +2667,63 @@ int HueGatewayClient::httpPut(const String& endpoint, const String& payload)
     _diagStats.lastHttpMethod = "PUT";
     _diagStats.lastHttpEndpoint = endpoint;
     _http.setTimeout(2000);
-    const bool eventWasActive = (_eventHandshakePending || _eventStreamConnected) && _eventClient.connected();
-    bool eventPausedForPut = false;
+    const bool eventWasActive = (_eventHandshakePending || _eventStreamConnected || _eventConnectPending);
 
-    if (eventWasActive && _eventAutoRestartEnabled && !hasTlsInternalHeadroom())
-    {
-        logWarning("HueGatewayClient", "Pausing EventStream for HTTPS PUT (internal TLS headroom low)");
-        _http.end();
-        stopEventStream();
-        _secureClient.stop();
-        delay(25);
-        eventPausedForPut = true;
-    }
-    
+    // Keep-alive, set per request because useHTTP10() and setReuse() stick to the
+    // shared client object. Without it every command pays a full TLS handshake,
+    // measured at ~1 s per command on this hardware against well under 150 ms on an
+    // open connection.
+    _http.useHTTP10(false);
+    _http.setReuse(true);
+
+    // Timing probe: cost of one command and whether the TLS connection was reused.
+    const unsigned long timingStartMs = millis();
+    const bool connectionReused = _secureClient.connected();
+
     _http.begin(_secureClient, url);
     _http.addHeader("Content-Type", "application/json");
     _http.addHeader("hue-application-key", _appKey);
-    
+
     int statusCode = _http.PUT(payload);
+
+    // A kept-alive connection the bridge closed while idle only shows up on the next
+    // send. Reconnect once and repeat -- the PUT is idempotent.
+    uint8_t retryReason = 0; // 1 = stale kept-alive connection, 2 = EventStream released
+    if (statusCode < 0 && connectionReused)
+    {
+        retryReason = 1;
+        _http.end();
+        _secureClient.stop();
+        _http.useHTTP10(false);
+        _http.setReuse(true);
+        _http.begin(_secureClient, url);
+        _http.addHeader("Content-Type", "application/json");
+        _http.addHeader("hue-application-key", _appKey);
+        statusCode = _http.PUT(payload);
+    }
+    if (statusCode < 0 && releaseEventStreamForRetry("PUT", eventWasActive))
+    {
+        retryReason = 2;
+        _http.useHTTP10(false);
+        _http.setReuse(true);
+        _http.begin(_secureClient, url);
+        _http.addHeader("Content-Type", "application/json");
+        _http.addHeader("hue-application-key", _appKey);
+        statusCode = _http.PUT(payload);
+    }
+
     _diagStats.lastHttpStatusCode = statusCode;
+    _lastHttpActivityMs = millis();
+
+    logInfo("HueGatewayClient", "TIMING PUT %s start=%lu dur=%lums reused=%d retry=%u status=%d internalFree=%u internalLargest=%u",
+            endpoint.c_str(),
+            timingStartMs,
+            millis() - timingStartMs,
+            connectionReused ? 1 : 0,
+            static_cast<unsigned>(retryReason),
+            statusCode,
+            static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)),
+            static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)));
 
     if (statusCode < 0)
     {
@@ -2411,17 +2761,7 @@ int HueGatewayClient::httpPut(const String& endpoint, const String& payload)
     
     _http.end();
 
-    if (eventPausedForPut)
-    {
-        if (!hasTlsInternalHeadroom())
-        {
-            logWarning("HueGatewayClient", "EventStream restart deferred after HTTP PUT (internal TLS headroom)");
-        }
-        else if (!startEventStream())
-        {
-            logError("HueGatewayClient", "EventStream restart after HTTP PUT failed");
-        }
-    }
+    // EventStream restart is handled by the module loop via startEventStream()/checkEventStreamConnect().
 
     return statusCode;
 }
@@ -2433,23 +2773,20 @@ int HueGatewayClient::httpDelete(const String& endpoint)
     _diagStats.lastHttpMethod = "DELETE";
     _diagStats.lastHttpEndpoint = endpoint;
     _http.setTimeout(2000);
-    const bool eventWasActive = (_eventHandshakePending || _eventStreamConnected) && _eventClient.connected();
-    bool eventPausedForDelete = false;
-
-    if (eventWasActive && _eventAutoRestartEnabled && !hasTlsInternalHeadroom())
-    {
-        logWarning("HueGatewayClient", "Pausing EventStream for HTTPS DELETE (internal TLS headroom low)");
-        _http.end();
-        stopEventStream();
-        _secureClient.stop();
-        delay(25);
-        eventPausedForDelete = true;
-    }
+    const bool eventWasActive = (_eventHandshakePending || _eventStreamConnected || _eventConnectPending);
 
     _http.begin(_secureClient, url);
     _http.addHeader("hue-application-key", _appKey);
 
     int statusCode = _http.sendRequest("DELETE");
+
+    if (statusCode < 0 && releaseEventStreamForRetry("DELETE", eventWasActive))
+    {
+        _http.begin(_secureClient, url);
+        _http.addHeader("hue-application-key", _appKey);
+        statusCode = _http.sendRequest("DELETE");
+    }
+
     _diagStats.lastHttpStatusCode = statusCode;
 
     if (statusCode < 0)
@@ -2469,17 +2806,7 @@ int HueGatewayClient::httpDelete(const String& endpoint)
 
     _http.end();
 
-    if (eventPausedForDelete)
-    {
-        if (!hasTlsInternalHeadroom())
-        {
-            logWarning("HueGatewayClient", "EventStream restart deferred after HTTP DELETE (internal TLS headroom)");
-        }
-        else if (!startEventStream())
-        {
-            logError("HueGatewayClient", "EventStream restart after HTTP DELETE failed");
-        }
-    }
+    // EventStream restart is handled by the module loop via startEventStream()/checkEventStreamConnect().
 
     return statusCode;
 }
@@ -2568,14 +2895,14 @@ bool HueGatewayClient::getMotionState(const String& motionRid, HueGatewayMotionS
     state.motionDetected = item["motion"]["motion"] | false;
 
     // Besitzer-RID für optionale Zusatzdaten ermitteln
-    state.reachable = true;
     String ownerRid;
     if (item["owner"]["rtype"].as<String>() == "device")
         ownerRid = item["owner"]["rid"].as<String>();
 
     if (ownerRid.length() > 0)
     {
-        fetchZigbeeReachableByOwner(ownerRid, state.reachable);
+        state.ownerRid = ownerRid;
+        state.reachableKnown = fetchZigbeeReachableByOwner(ownerRid, state.reachable);
         fetchTemperatureByOwner(ownerRid, state.temperature);
         fetchLightLevelByOwner(ownerRid, state.lightLevelLux);
         fetchBatteryByOwner(ownerRid, state.batteryPercent);
@@ -2608,15 +2935,15 @@ bool HueGatewayClient::getContactState(const String& contactRid, HueGatewayConta
     state.contactOpen = (strcmp(reportState, "no_contact") == 0);
 
     // Besitzer-RID für optionale Zusatzdaten
-    state.reachable = true;
     String ownerRid;
     if (item["owner"]["rtype"].as<String>() == "device")
         ownerRid = item["owner"]["rid"].as<String>();
 
     if (ownerRid.length() > 0)
     {
-        fetchZigbeeReachableByOwner(ownerRid, state.reachable);
-        fetchTamperByOwner(ownerRid, state.tampered);
+        state.ownerRid = ownerRid;
+        state.reachableKnown = fetchZigbeeReachableByOwner(ownerRid, state.reachable);
+        state.tamperKnown = fetchTamperByOwner(ownerRid, state.tampered);
         fetchTemperatureByOwner(ownerRid, state.temperature);
         fetchBatteryByOwner(ownerRid, state.batteryPercent);
     }
@@ -2639,99 +2966,75 @@ bool HueGatewayClient::getOwnerRidFromResource(const String& resourceType, const
     return ownerRid.length() > 0;
 }
 
-bool HueGatewayClient::fetchTemperatureByOwner(const String& ownerRid, float& celsius)
+// Finds the service of one device in the list of all services of that type. The filter
+// keeps the reply small: unfiltered it only fit a handful of devices.
+JsonObjectConst HueGatewayClient::findServiceByOwner(const char* rtype, const char* field, const String& ownerRid, JsonDocument& doc)
 {
-    if (!_initialized) return false;
-    DynamicJsonDocument doc(2048);
-    const int sc = httpGet("/clip/v2/resource/temperature", doc);
-    if (!isHttpSuccessStatus(sc)) return false;
+    if (!_initialized) return JsonObjectConst();
+    StaticJsonDocument<256> filterDoc;
+    filterDoc["data"][0]["owner"]["rid"] = true;
+    filterDoc["data"][0][field] = true;
+    const int sc = httpGet(String("/clip/v2/resource/") + rtype, doc, &filterDoc);
+    if (!isHttpSuccessStatus(sc)) return JsonObjectConst();
     for (JsonObjectConst item : doc["data"].as<JsonArrayConst>())
     {
         if (item["owner"]["rid"].as<String>() == ownerRid)
-        {
-            celsius = item["temperature"]["temperature"] | NAN;
-            return !isnan(celsius);
-        }
+            return item;
     }
-    return false;
+    return JsonObjectConst();
+}
+
+float HueGatewayClient::hueLightLevelToLux(int32_t level)
+{
+    return (level > 1) ? powf(10.0f, (level - 1) / 10000.0f) : 0.0f;
+}
+
+bool HueGatewayClient::fetchTemperatureByOwner(const String& ownerRid, float& celsius)
+{
+    DynamicJsonDocument doc(kServiceListDocSize);
+    JsonObjectConst item = findServiceByOwner("temperature", "temperature", ownerRid, doc);
+    if (item.isNull()) return false;
+    celsius = item["temperature"]["temperature"] | NAN;
+    return !isnan(celsius);
 }
 
 bool HueGatewayClient::fetchLightLevelByOwner(const String& ownerRid, float& lux)
 {
-    if (!_initialized) return false;
-    DynamicJsonDocument doc(2048);
-    const int sc = httpGet("/clip/v2/resource/light_level", doc);
-    if (!isHttpSuccessStatus(sc)) return false;
-    for (JsonObjectConst item : doc["data"].as<JsonArrayConst>())
-    {
-        if (item["owner"]["rid"].as<String>() == ownerRid)
-        {
-            // Hue light_level: 10000 * log10(lux) + 1 → Rückrechnung
-            const int32_t hueLux = item["light"]["light_level"] | 0;
-            lux = (hueLux > 1) ? powf(10.0f, (hueLux - 1) / 10000.0f) : 0.0f;
-            return true;
-        }
-    }
-    return false;
+    DynamicJsonDocument doc(kServiceListDocSize);
+    JsonObjectConst item = findServiceByOwner("light_level", "light", ownerRid, doc);
+    JsonVariantConst level = item["light"]["light_level"];
+    if (level.isNull()) return false;
+    lux = hueLightLevelToLux(level.as<int32_t>());
+    return true;
 }
 
 bool HueGatewayClient::fetchBatteryByOwner(const String& ownerRid, uint8_t& percent)
 {
-    if (!_initialized) return false;
-    DynamicJsonDocument doc(2048);
-    const int sc = httpGet("/clip/v2/resource/device_power", doc);
-    if (!isHttpSuccessStatus(sc)) return false;
-    for (JsonObjectConst item : doc["data"].as<JsonArrayConst>())
-    {
-        if (item["owner"]["rid"].as<String>() == ownerRid)
-        {
-            const int pct = item["power_state"]["battery_level"] | -1;
-            if (pct >= 0)
-            {
-                percent = static_cast<uint8_t>(min(pct, 100));
-                return true;
-            }
-        }
-    }
-    return false;
+    DynamicJsonDocument doc(kServiceListDocSize);
+    JsonObjectConst item = findServiceByOwner("device_power", "power_state", ownerRid, doc);
+    const int pct = item["power_state"]["battery_level"] | -1;
+    if (pct < 0) return false;
+    percent = static_cast<uint8_t>(min(pct, 100));
+    return true;
 }
 
 bool HueGatewayClient::fetchTamperByOwner(const String& ownerRid, bool& tampered)
 {
-    if (!_initialized) return false;
-    DynamicJsonDocument doc(2048);
-    const int sc = httpGet("/clip/v2/resource/tamper", doc);
-    if (!isHttpSuccessStatus(sc)) return false;
-    for (JsonObjectConst item : doc["data"].as<JsonArrayConst>())
-    {
-        if (item["owner"]["rid"].as<String>() == ownerRid)
-        {
-            for (JsonObjectConst report : item["tamper_reports"].as<JsonArrayConst>())
-            {
-                tampered = (report["state"].as<String>() == "tampered");
-                return true;
-            }
-        }
-    }
-    return false;
+    DynamicJsonDocument doc(kServiceListDocSize);
+    JsonObjectConst item = findServiceByOwner("tamper", "tamper_reports", ownerRid, doc);
+    if (item.isNull()) return false;
+    // No report yet means the sensor was never tampered with.
+    tampered = (item["tamper_reports"][0]["state"].as<String>() == "tampered");
+    return true;
 }
 
 bool HueGatewayClient::fetchZigbeeReachableByOwner(const String& ownerRid, bool& reachable)
 {
-    if (!_initialized) return false;
-    DynamicJsonDocument doc(2048);
-    const int sc = httpGet("/clip/v2/resource/zigbee_connectivity", doc);
-    if (!isHttpSuccessStatus(sc)) return false;
-    for (JsonObjectConst item : doc["data"].as<JsonArrayConst>())
-    {
-        if (item["owner"]["rid"].as<String>() == ownerRid)
-        {
-            const String status = item["status"].as<String>();
-            reachable = (status == "connected");
-            return true;
-        }
-    }
-    return false;
+    DynamicJsonDocument doc(kServiceListDocSize);
+    JsonObjectConst item = findServiceByOwner("zigbee_connectivity", "status", ownerRid, doc);
+    if (item.isNull()) return false;
+    reachable = (item["status"].as<String>() == "connected");
+    return true;
 }
 
 bool HueGatewayClient::getButtonState(const String& buttonRid, HueGatewayButtonState& state)
@@ -2776,9 +3079,17 @@ int HueGatewayClient::parseEventPayloadFull(const String& payload,
     if (sensorUpdates == nullptr || maxSensorUpdates <= 0 || payload.length() == 0)
         return lightCount;
 
+    // Filtered: one payload can carry many light updates as well, which would
+    // otherwise fill the document and drop the sensor events with them.
+    StaticJsonDocument<512> filterDoc;
+    JsonObject filterItem = filterDoc[0]["data"][0].to<JsonObject>();
+    for (const char* key : {"id", "type", "owner", "motion", "contact_report", "button", "metadata",
+                            "relative_rotary", "status", "temperature", "light", "power_state", "tamper_reports"})
+        filterItem[key] = true;
+
     static DynamicJsonDocument sensorDoc(4096);
     sensorDoc.clear();
-    if (deserializeJson(sensorDoc, payload) != DeserializationError::Ok)
+    if (deserializeJson(sensorDoc, payload, DeserializationOption::Filter(filterDoc)) != DeserializationError::Ok)
         return lightCount;
 
     JsonArrayConst events = sensorDoc.as<JsonArrayConst>();
@@ -2795,7 +3106,49 @@ int HueGatewayClient::parseEventPayloadFull(const String& payload,
             if (id[0] == '\0')
                 continue;
 
-            if (strcmp(type, "motion") == 0)
+            // Services of a device (reachability, temperature, ...) are matched by their owner.
+            const char* ownerRid = item["owner"]["rid"] | "";
+            auto addServiceUpdate = [&](HueGatewayEventSensorUpdate::Type serviceType, float value)
+            {
+                if (ownerRid[0] == '\0')
+                    return;
+                HueGatewayEventSensorUpdate& su = sensorUpdates[sensorCount++];
+                su.type = serviceType;
+                su.resourceId = String(ownerRid);
+                su.value = value;
+            };
+
+            if (strcmp(type, "zigbee_connectivity") == 0)
+            {
+                const char* status = item["status"] | "";
+                if (status[0] != '\0')
+                    addServiceUpdate(HueGatewayEventSensorUpdate::Type::Reachable, strcmp(status, "connected") == 0 ? 1.0f : 0.0f);
+            }
+            else if (strcmp(type, "temperature") == 0)
+            {
+                JsonVariantConst v = item["temperature"]["temperature"];
+                if (!v.isNull())
+                    addServiceUpdate(HueGatewayEventSensorUpdate::Type::Temperature, v.as<float>());
+            }
+            else if (strcmp(type, "light_level") == 0)
+            {
+                JsonVariantConst v = item["light"]["light_level"];
+                if (!v.isNull())
+                    addServiceUpdate(HueGatewayEventSensorUpdate::Type::LightLevel, hueLightLevelToLux(v.as<int32_t>()));
+            }
+            else if (strcmp(type, "device_power") == 0)
+            {
+                JsonVariantConst v = item["power_state"]["battery_level"];
+                if (!v.isNull())
+                    addServiceUpdate(HueGatewayEventSensorUpdate::Type::Battery, v.as<float>());
+            }
+            else if (strcmp(type, "tamper") == 0)
+            {
+                const char* s = item["tamper_reports"][0]["state"] | "";
+                if (s[0] != '\0')
+                    addServiceUpdate(HueGatewayEventSensorUpdate::Type::Tamper, strcmp(s, "tampered") == 0 ? 1.0f : 0.0f);
+            }
+            else if (strcmp(type, "motion") == 0)
             {
                 JsonVariantConst motionVar = item["motion"]["motion"];
                 if (!motionVar.isNull())

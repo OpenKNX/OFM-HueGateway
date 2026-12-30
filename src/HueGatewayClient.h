@@ -30,6 +30,7 @@ struct HueGatewayLightState
     bool supportsColorTemp;
     bool supportsColor;
     String id;
+    String ownerRid;  // device the light belongs to
     String name;
     String room;
     String roomRid;
@@ -67,31 +68,36 @@ struct HueGatewayTargetInfo
 struct HueGatewayMotionState
 {
     String id;
+    String ownerRid;         // Gerät, zu dem der Sensor gehört
     bool motionDetected;
     bool reachable;
+    bool reachableKnown;     // false = Erreichbarkeit nicht lesbar
     // Optionale Zusatzdaten (NaN / 255 wenn nicht verfügbar)
     float temperature;       // °C, NAN wenn nicht verfügbar
-    float lightLevelLux;     // Lux, 0 wenn nicht verfügbar
+    float lightLevelLux;     // Lux, NAN wenn nicht verfügbar
     uint8_t batteryPercent;  // 0-100, 255 wenn nicht verfügbar
 
     HueGatewayMotionState()
-        : motionDetected(false), reachable(true)
-        , temperature(NAN), lightLevelLux(0.0f), batteryPercent(255) {}
+        : motionDetected(false), reachable(false), reachableKnown(false)
+        , temperature(NAN), lightLevelLux(NAN), batteryPercent(255) {}
 };
 
 struct HueGatewayContactState
 {
     String id;
+    String ownerRid;         // Gerät, zu dem der Sensor gehört
     bool contactOpen;        // true = geöffnet (no_contact), false = geschlossen (contact)
     bool reachable;
+    bool reachableKnown;     // false = Erreichbarkeit nicht lesbar
     // Optionale Zusatzdaten
     bool tampered;           // Sabotagekontakt ausgelöst
+    bool tamperKnown;        // false = Sabotage-Status nicht lesbar
     float temperature;       // °C, NAN wenn nicht verfügbar
     uint8_t batteryPercent;  // 0-100, 255 wenn nicht verfügbar
 
     HueGatewayContactState()
-        : contactOpen(false), reachable(true)
-        , tampered(false), temperature(NAN), batteryPercent(255) {}
+        : contactOpen(false), reachable(false), reachableKnown(false)
+        , tampered(false), tamperKnown(false), temperature(NAN), batteryPercent(255) {}
 };
 
 struct HueGatewayButtonState
@@ -128,9 +134,13 @@ struct HueGatewayServiceRid
 /** Sensorereignis aus dem SSE-Eventstream (Bewegungsmelder, Kontakt, Taster, Drehregler) */
 struct HueGatewayEventSensorUpdate
 {
-    enum class Type { Unknown, Motion, Contact, Button, Rotary };
+    enum class Type { Unknown, Motion, Contact, Button, Rotary,
+                      // Device services: resourceId holds the owner (device) RID
+                      Reachable, Temperature, LightLevel, Battery, Tamper };
     Type type;
     String resourceId;
+    // Device services: °C, lux, percent, or 0/1
+    float value;
     // Motion
     bool motionDetected;
     // Contact
@@ -215,8 +225,8 @@ public:
     * @param fadeDurationSec Transition duration in seconds (0 = immediate)
     * @return true on success
      */
-    bool setLightState(const String& lightId, bool on, uint8_t brightness, uint8_t fadeDurationSec = 0);
-    bool setGroupedLightState(const String& groupedLightId, bool on, uint8_t brightness, uint8_t fadeDurationSec = 0);
+    bool setLightState(const String& lightId, bool on, uint8_t brightness, uint8_t fadeDurationSec = 0, bool includeOnState = true);
+    bool setGroupedLightState(const String& groupedLightId, bool on, uint8_t brightness, uint8_t fadeDurationSec = 0, bool includeOnState = true);
 
     /**
     * @brief Applies relative dimming delta to a light.
@@ -245,10 +255,10 @@ public:
     * @param fadeDurationSec Fade duration in seconds (0 = instant)
     * @return true on success
      */
-    bool setLightStateWithColorTemp(const String& lightId, bool on, uint8_t brightness, 
-                                    uint16_t mirek, uint8_t fadeDurationSec);
+    bool setLightStateWithColorTemp(const String& lightId, bool on, uint8_t brightness,
+                                    uint16_t mirek, uint8_t fadeDurationSec, bool includeOnState = true);
     bool setGroupedLightStateWithColorTemp(const String& groupedLightId, bool on, uint8_t brightness,
-                                           uint16_t mirek, uint8_t fadeDurationSec);
+                                           uint16_t mirek, uint8_t fadeDurationSec, bool includeOnState = true);
     
     /**
     * @brief Sets the color temperature of a light.
@@ -272,9 +282,40 @@ public:
 
     bool pingBridgeApiV2();
 
+    /**
+    * @brief Keeps the REST connection for commands open. Call from the module loop.
+    * With PSRAM it refreshes the idle TLS connection with a small request before
+    * the bridge closes it, so the first command after a pause needs no handshake.
+    * Without PSRAM it closes the idle connection: the TLS context then occupies
+    * internal RAM, and that is exactly what the EventStream needs to come up.
+     */
+    void loopKeepAlive();
+
+    /**
+    * @brief Frees the EventStream's TLS context so a failed request can be retried.
+    * Only worth doing once a request has actually failed: internal RAM fits one TLS
+    * context at a time, but giving the EventStream up in advance cost it on every
+    * single request.
+    * @return true when the context was freed, i.e. a retry makes sense
+     */
+    bool releaseEventStreamForRetry(const char* method, bool eventWasActive);
+
+    /**
+    * @brief Diagnostics only: sends a raw payload to a resource (fade test).
+    * @param resourceType "light" or "grouped_light"
+    */
+    bool diagRawPut(const char* resourceType, const String& rid, const String& payload);
+
+    /**
+    * @brief Diagnostics only: reads on-state and brightness percent of a resource.
+    */
+    bool diagReadState(const char* resourceType, const String& rid, bool& on, uint8_t& brightnessPercent);
+
     bool startEventStream();
     void stopEventStream();
     bool isEventStreamConnected() { return _eventStreamConnected && _eventClient.connected(); }
+    bool isEventStreamConnectPending() const { return _eventConnectPending; }
+    void checkEventStreamConnect();
     void setEventStreamAutoRestartEnabled(bool enabled) { _eventAutoRestartEnabled = enabled; }
     bool isEventStreamAutoRestartEnabled() const { return _eventAutoRestartEnabled; }
     int pollEventStream(HueGatewayEventLightUpdate* updates, int maxUpdates);
@@ -366,6 +407,8 @@ public:
     bool fetchTamperByOwner(const String& ownerRid, bool& tampered);
     /** Liest Zigbee-Erreichbarkeit (über Besitzer-RID). */
     bool fetchZigbeeReachableByOwner(const String& ownerRid, bool& reachable);
+    /** Rechnet den Hue-Wert light_level (10000 * log10(lux) + 1) in Lux um. */
+    static float hueLightLevelToLux(int32_t level);
     /** Ermittelt die Besitzer-RID (Device) aus einer beliebigen Resource-Response. */
     bool getOwnerRidFromResource(const String& resourceType, const String& resourceId, String& ownerRid);
 
@@ -417,6 +460,7 @@ private:
     String _appKey;
     HTTPClient _http;
     WiFiClientSecure _secureClient;
+    unsigned long _lastHttpActivityMs = 0; // 0 = no kept-alive connection open
     WiFiClientSecure _eventClient;
     bool _eventStreamConnected;
     bool _eventHandshakePending;
@@ -429,6 +473,15 @@ private:
     String _eventLineBuffer;
     String _eventDataBuffer;
     DiagnosticsStats _diagStats;
+
+    // Async EventStream connect (FreeRTOS task on Core 0)
+    volatile bool _eventConnectPending;
+    volatile bool _eventConnectDone;
+    volatile bool _eventConnectOk;
+    volatile bool _eventConnectAbort;
+    TaskHandle_t _eventConnectTask;
+    static constexpr uint32_t kEventConnectStackSize = 12288u;
+    static void sEventStreamConnectTask(void* param);
 
     struct LightLocation
     {
@@ -476,6 +529,7 @@ private:
     String buildUrl(const String& endpoint);
     static void xyToRgb(float x, float y, uint8_t& red, uint8_t& green, uint8_t& blue);
     int parseEventPayload(const String& payload, HueGatewayEventLightUpdate* updates, int maxUpdates);
+    JsonObjectConst findServiceByOwner(const char* rtype, const char* field, const String& ownerRid, JsonDocument& doc);
     int parseEventPayloadFull(const String& payload,
                               HueGatewayEventLightUpdate* lightUpdates, int maxLightUpdates,
                               HueGatewayEventSensorUpdate* sensorUpdates, int maxSensorUpdates,
