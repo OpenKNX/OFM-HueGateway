@@ -4,6 +4,7 @@
 #include <memory>
 #include <math.h>
 #include <esp_heap_caps.h>
+#include <lwip/sockets.h>
 #include <mbedtls/platform.h>
 #include "OpenKNX.h"
 
@@ -2177,6 +2178,16 @@ void HueGatewayClient::checkEventStreamConnect()
     }
 
     logInfo("HueGatewayClient", "EventStream handshake complete");
+
+    // A bridge that loses power does not close the connection, and this side only
+    // receives, so the stream would look connected until the lwIP default ends it after
+    // 2 h. Probe after 15 s of silence, every 5 s, and give up after 3 (about 30 s).
+    const int keepIdleSec = 15;
+    const int keepIntervalSec = 5;
+    const int keepCount = 3;
+    _eventClient.setSocketOption(IPPROTO_TCP, TCP_KEEPIDLE, &keepIdleSec, sizeof(keepIdleSec));
+    _eventClient.setSocketOption(IPPROTO_TCP, TCP_KEEPINTVL, &keepIntervalSec, sizeof(keepIntervalSec));
+    _eventClient.setSocketOption(IPPROTO_TCP, TCP_KEEPCNT, &keepCount, sizeof(keepCount));
 
     _eventClient.printf("GET /eventstream/clip/v2 HTTP/1.1\r\n");
     _eventClient.printf("Host: %s\r\n", _bridgeIP.c_str());

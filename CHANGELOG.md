@@ -10,6 +10,7 @@ Alle wesentlichen Änderungen an diesem Projekt werden in dieser Datei dokumenti
 - **Steckdosen: Dauerabfrage der Bridge nach dem ersten Schaltbefehl.** Das Nachlesen nach einem Befehl wurde bei Steckdosen nie beendet. Änderungen von außen (z. B. Hue-App) kommen jetzt über den Eventstream.
 - **Steckdosen: „Gerät erreichbar" war immer 1.** Der Wert kommt jetzt aus dem Zigbee-Status der Bridge.
 - **Status auf KNX konnte nach einer Unterbrechung zur Bridge veraltet bleiben.** Der Eventstream meldet Änderungen während der Unterbrechung nicht nach. Das Gateway liest jetzt alle Kanäle einmal, sobald der Eventstream verbunden ist (nach dem Start und nach jeder Neuverbindung), und sendet nur geänderte Werte.
+- **Stromausfall der Bridge blieb unbemerkt.** Die Bridge beendet den Eventstream dann nicht, und das Gateway hielt ihn bis zu zwei Stunden für verbunden; in dieser Zeit kamen keine Änderungen aus Hue an. Das Gateway prüft die Verbindung jetzt und verbindet sich nach etwa 30 s ohne Antwort neu.
 
 ## [0.11.0] - 2026-11-27 — Dauerhafte Verbindung zur Bridge und gemerkte Helligkeit
 
