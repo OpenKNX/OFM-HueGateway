@@ -595,6 +595,26 @@ void HueGatewayLight::updateFromHue(bool on, uint8_t brightness, uint16_t colorT
     }
 }
 
+void HueGatewayLight::setReachableKo(bool enabled, uint16_t koReachable)
+{
+    _optReachable = enabled;
+    _koReachable = koReachable;
+    _reachableReadPending = enabled;
+}
+
+void HueGatewayLight::updateReachable(bool reachable)
+{
+    _reachable = reachable;
+    if (_initialized && _optReachable)
+        knx.getGroupObject(_koReachable).valueCompare(_reachable, Dpt(1, 2));
+}
+
+void HueGatewayLight::applyServiceUpdate(const HueGatewayEventSensorUpdate& update)
+{
+    if (update.type == HueGatewayEventSensorUpdate::Type::Reachable)
+        updateReachable(update.value != 0.0f);
+}
+
 void HueGatewayLight::sendStatusToKnx()
 {
     if (!_initialized)

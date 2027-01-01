@@ -21,8 +21,10 @@
  *   Button 2: koBase+2, koBase+3
  *   Button 3: koBase+4, koBase+5
  *   Button 4: koBase+6, koBase+7
- *   Rotary:   koBase+8, koBase+9
- *   Reserved: koBase+10, koBase+11
+ *   Rotary:   koBase+8
+ *   Reachable (optional): koBase+9
+ *   Reserved: koBase+10
+ *   Battery (optional):   koBase+11
  *
  * Device type discriminator: 2
  */
@@ -87,6 +89,7 @@ public:
         , _name(name)
         , _buttonCount(buttonCount > MAX_BUTTONS ? MAX_BUTTONS : buttonCount)
         , _reachable(false)
+        , _reachableKnown(false)
         , _initialized(false)
         , _hasRotary(false)
         , _rotaryStepPercent(13)
@@ -99,8 +102,7 @@ public:
             _koBtn[i][1] = 0;
             // _btnCfg[i] is default-initialized by ButtonConfig defaults
         }
-        _rotaryKo[0]       = 0;
-        _rotaryKo[1]       = 0;
+        _rotaryKo       = 0;
         _rotaryFunction    = RotaryFunction::Dimmen;
         _rotaryServiceRid  = "";
     }
@@ -112,18 +114,21 @@ public:
     uint8_t getButtonCount() const { return _buttonCount; }
 
     /**
-     * @brief Initializes KO mapping (2 KO slots per button, 2 for rotary).
+     * @brief Initializes KO mapping (2 KO slots per button, 1 for rotary).
      * koBase is the first KO of this channel's block.
+     * @param optReachable Enable Reachable-KO (slot 9, DPST-1-2)
+     * @param optBattery Enable Battery-KO (slot 11, DPST-5-1)
      */
-    void begin(uint16_t koBase)
+    void begin(uint16_t koBase, bool optReachable = false, bool optBattery = false)
     {
+        _optReachable = optReachable; _koReachable = koBase + 9;
+        _optBattery   = optBattery;   _koBattery   = koBase + 11;
         for (uint8_t i = 0; i < MAX_BUTTONS; i++)
         {
             _koBtn[i][0] = koBase + i * 2;
             _koBtn[i][1] = koBase + i * 2 + 1;
         }
-        _rotaryKo[0] = koBase + 8;
-        _rotaryKo[1] = koBase + 9;
+        _rotaryKo = koBase + 8;
         _initialized = true;
     }
 
@@ -153,7 +158,45 @@ public:
         return (code <= 7) ? map[code] : "?";
     }
 
-    void updateReachable(bool reachable) { _reachable = reachable; }
+    bool hasReachableKo() const { return _optReachable; }
+    bool hasBatteryKo() const { return _optBattery; }
+
+    /** The channel is configured with the device RID, which also owns the services. */
+    String getOwnerRid() const override { return _resourceId; }
+
+    /** Updates the reachability and sends it to KNX if changed. */
+    void updateReachable(bool reachable)
+    {
+        _reachable = reachable;
+        _reachableKnown = true;
+        sendOptionalKosToKnx();
+    }
+
+    /** Updates the battery level (0-100 %) and sends it to KNX if changed. */
+    void updateBattery(uint8_t percent)
+    {
+        _batteryPercent = percent;
+        sendOptionalKosToKnx();
+    }
+
+    void applyServiceUpdate(const HueGatewayEventSensorUpdate& update) override
+    {
+        if (update.type == HueGatewayEventSensorUpdate::Type::Reachable)
+            updateReachable(update.value != 0.0f);
+        else if (update.type == HueGatewayEventSensorUpdate::Type::Battery)
+            updateBattery(static_cast<uint8_t>(update.value));
+    }
+
+    void sendOptionalKosToKnx()
+    {
+        if (!_initialized) return;
+
+        if (_optReachable && _reachableKnown)
+            knx.getGroupObject(_koReachable).valueCompare(_reachable, Dpt(1, 2));
+
+        if (_optBattery && _batteryPercent != 255)
+            knx.getGroupObject(_koBattery).valueCompare(_batteryPercent, Dpt(5, 1));
+    }
 
     // ---- Service RID management ----
 
@@ -284,7 +327,7 @@ public:
 
     void handleRotaryEvent(bool clockwise, int steps)
     {
-        if (!_initialized || !_hasRotary || _rotaryKo[0] == 0) return;
+        if (!_initialized || !_hasRotary || _rotaryKo == 0) return;
 
         const bool invert = false;  // Rotary has no invert option
         const bool up = clockwise ^ invert;
@@ -302,7 +345,7 @@ public:
             {
                 // Relative dimming — send step command. DPT 3.007 step code defines
                 // the number of intervals (100%/2^(code-1)), actuator stops on its own.
-                sendDpt3(_rotaryKo[0], up, _rotaryStepCode);
+                sendDpt3(_rotaryKo, up, _rotaryStepCode);
                 logDebug("HueGatewayButton", "%s - Rotary %s DPT3.007 code=%u(%s)",
                          _name.c_str(), up ? "+" : "-", _rotaryStepCode, stepCodePct(_rotaryStepCode));
                 break;
@@ -313,7 +356,7 @@ public:
                 if (newVal < 0)   newVal = 0;
                 if (newVal > 100) newVal = 100;
                 _rotaryValue = static_cast<uint8_t>(newVal);
-                knx.getGroupObject(_rotaryKo[0]).value(_rotaryValue, Dpt(5, 1));
+                knx.getGroupObject(_rotaryKo).value(_rotaryValue, Dpt(5, 1));
                 logDebug("HueGatewayButton", "%s - Rotary %s -> KNX DPT5 %u",
                          _name.c_str(), up ? "+" : "-", _rotaryValue);
                 break;
@@ -326,7 +369,7 @@ public:
                 if (newVal < 2000) newVal = 2000;
                 if (newVal > 6536) newVal = 6536;
                 _rotaryValue16 = static_cast<uint16_t>(newVal);
-                knx.getGroupObject(_rotaryKo[0]).value(_rotaryValue16, Dpt(7, 600));
+                knx.getGroupObject(_rotaryKo).value(_rotaryValue16, Dpt(7, 600));
                 logDebug("HueGatewayButton", "%s - Rotary CT %s -> KNX DPT7.600 %u K",
                          _name.c_str(), up ? "+" : "-", _rotaryValue16);
                 break;
@@ -339,6 +382,10 @@ private:
     String _name;
     uint8_t _buttonCount;
     bool _reachable;
+    bool _reachableKnown;
+    uint8_t _batteryPercent = 255;  // 255 = not known
+    bool _optReachable = false; uint16_t _koReachable = 0;
+    bool _optBattery = false;   uint16_t _koBattery = 0;
     bool _initialized;
 
     // Per-button state (KurzTyp + LangTyp config + runtime)
@@ -350,7 +397,7 @@ private:
     RotaryFunction _rotaryFunction;
     uint8_t _rotaryStepPercent;
     uint8_t _rotaryStepCode;
-    uint16_t _rotaryKo[2];
+    uint16_t _rotaryKo;
     String _rotaryServiceRid;
     uint8_t _rotaryValue   = 50;         // current absolute value in percent (DPT 5.001, 0..100)
     uint16_t _rotaryValue16 = 4000;      // current absolute value (DPT 7.600, Kelvin)

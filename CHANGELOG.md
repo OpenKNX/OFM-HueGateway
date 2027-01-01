@@ -4,6 +4,13 @@ Alle wesentlichen Änderungen an diesem Projekt werden in dieser Datei dokumenti
 
 ## [Unveröffentlicht]
 
+### Geändert (Breaking)
+- **KO-Block wächst von 12 auf 13 KOs je Kanal.** Die KO-Nummern verschieben sich ab Kanal 2 um (Kanalnummer − 1). Hue-Gruppenadressen müssen in der ETS nach dem Update geprüft und neu verknüpft werden.
+
+### Hinzugefügt
+- **Leuchten: optionales KO „Gerät erreichbar"** (DPT 1.002, KO +12), für einzelne Leuchten, nicht für Räume und Zonen. Standard aus.
+- **Taster/Schalter: optionale KOs „Gerät erreichbar"** (DPT 1.002, KO +9) **und „Batterie"** (DPT 5.001, KO +11). Standard aus. Die Werte hängen davon ab, was die Bridge für den Taster meldet.
+
 ### Behoben
 - **Bewegungsmelder und Kontaktsensoren meldeten nur Bewegung bzw. Kontakt.** Helligkeit, Temperatur, Batterie, Erreichbarkeit und Sabotage wurden nur ohne Eventstream abgefragt, und auch dann mit der Geräte-ID statt der ID des Sensors. Das Gateway liest sie jetzt nach dem Start einmal und übernimmt danach die Meldungen aus dem Eventstream. Die Abfrage funktioniert auch bei vielen Geräten an der Bridge, und 0 Lux wird gemeldet.
 - **Steckdosen, Bewegungsmelder und Kontaktsensoren beantworteten Leseanforderungen erst nach der ersten Änderung.** Der Zustand wird jetzt nach dem Start gelesen. Bei Steckdosen geht er nur auf „Status Schalten"; das KO „Schalten" sendet beim Start nicht.

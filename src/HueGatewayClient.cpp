@@ -3048,6 +3048,20 @@ bool HueGatewayClient::fetchZigbeeReachableByOwner(const String& ownerRid, bool&
     return true;
 }
 
+bool HueGatewayClient::fetchZigbeeReachableAll(std::vector<HueGatewayReachable>& states)
+{
+    if (!_initialized) return false;
+    StaticJsonDocument<256> filterDoc;
+    filterDoc["data"][0]["owner"]["rid"] = true;
+    filterDoc["data"][0]["status"] = true;
+    DynamicJsonDocument doc(kServiceListDocSize);
+    const int sc = httpGet("/clip/v2/resource/zigbee_connectivity", doc, &filterDoc);
+    if (!isHttpSuccessStatus(sc)) return false;
+    for (JsonObjectConst item : doc["data"].as<JsonArrayConst>())
+        states.push_back({item["owner"]["rid"].as<String>(), item["status"].as<String>() == "connected"});
+    return true;
+}
+
 bool HueGatewayClient::getButtonState(const String& buttonRid, HueGatewayButtonState& state)
 {
     if (!_initialized)

@@ -19,7 +19,7 @@ Die folgenden Tabellen fassen alle Kommunikationsobjekte zusammen. Details zu Si
 
 #### Pro-Kanal Kommunikationsobjekte
 
-Jeder Hue-Kanal belegt einen festen Block von 12 aufeinanderfolgenden KOs (Offset `+0`..`+11`, absolute Nummer abhängig vom Kanalindex). Je nach **Gerätetyp** werden dieselben Slots unterschiedlich belegt, teils mit anderem DPT. Welche KOs eingeblendet werden, steht in der Spalte Erklärung.
+Jeder Hue-Kanal belegt einen festen Block von 13 aufeinanderfolgenden KOs (Offset `+0`..`+12`, absolute Nummer abhängig vom Kanalindex). Je nach **Gerätetyp** werden dieselben Slots unterschiedlich belegt, teils mit anderem DPT. Welche KOs eingeblendet werden, steht in der Spalte Erklärung.
 
 |  KO | Geräte-Typ | DPT | Bezeichnung | Erklärung |
 |----:|---|---:|---|---|
@@ -51,9 +51,11 @@ Jeder Hue-Kanal belegt einen festen Block von 12 aufeinanderfolgenden KOs (Offse
 |  +8 | Licht | 232.600 | Status RGB | Ausgang RGB. Nur Lampentyp *Farbe RGB*, nicht bei *Nur KNX zu Hue* |
 |  +8 | Taster/Schalter | 3.007 / 5.001 / 3.007 / 7.600 | Drehregler | Ausgang, DPT je Funktion Dimmen / Wertgeber / Lautstärke / Farbtemperatur. Nur mit Drehregler |
 |  +9 | Licht | 1.003 | Sperre Lichtmanager | Eingang, 1 = gesperrt. Ab Lampentyp *Dimmbar* mit Lichtmanager-Zuordnung |
-|  +9 | Kontaktsensor, Steckdose | 1.002 | Gerät erreichbar | Ausgang, 1 = erreichbar. Optional, siehe Gerät erreichbar verwenden |
+|  +9 | Kontaktsensor, Steckdose, Taster/Schalter | 1.002 | Gerät erreichbar | Ausgang, 1 = erreichbar. Optional, siehe Gerät erreichbar verwenden |
 | +10 | Licht | 1.011 | Status Sperre Lichtmanager | Ausgang. Wie +9 |
 | +11 | Licht, Steckdose | 18.001 / 17.001 | Szene | Eingang, nur mit Szenensteuerung. DPT 18.001 wenn *Szene speichern* aktiv, sonst 17.001 (nur Abruf) |
+| +11 | Taster/Schalter | 5.001 | Batterie | Ausgang Ladung 0..100 %. Optional, siehe Batterie verwenden |
+| +12 | Licht | 1.002 | Gerät erreichbar | Ausgang, 1 = erreichbar. Optional, siehe Gerät erreichbar verwenden. Nur Zieltyp *Licht-ID*, nicht bei *Nur KNX zu Hue* |
 
 ¹ Kurzdruck, DPT je Option: 1.001 Schalten, 3.007 Dimmen relativ, 18.001 Szenennummer, 1.007 Schritt/Stop, 5.001 Prozentwert, 9.001 Temperaturwert, 5.010 1-Byte Wert, 7.001 2-Byte Wert — siehe Taste Kurzdruck.
 

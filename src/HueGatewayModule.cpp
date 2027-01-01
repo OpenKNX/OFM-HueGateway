@@ -3135,7 +3135,13 @@ void HueGatewayModule::setupDevices()
                         if (!_devices[ch]) continue;
                     }
                     auto* btn = static_cast<HueGatewayButton*>(_devices[ch]);
-                    btn->begin(koBase);
+                    btn->begin(koBase,
+                        #ifdef ParamHUE_CHOptReachable
+                        ParamHUE_CHOptReachable != 0, ParamHUE_CHOptBattery != 0
+                        #else
+                        false, false
+                        #endif
+                    );
                     // Apply per-button KurzTyp/LangTyp settings from ETS parameters
                     #ifdef ParamHUE_CHBtn1KurzTyp
                     {
@@ -3617,6 +3623,10 @@ void HueGatewayModule::setupDevices()
 
         setupLight->begin(koSwitch, koBrightness, koDimming, koStatusSwitch, koStatusBrightness, koStatusColorTemp, koStatusColorRGB);
         setupLight->setGroupedTarget(targetIsGrouped);
+        setupLight->setOwnerRid(targetIsGrouped ? String() : selectedLight->ownerRid);
+        #ifdef ParamHUE_CHOptReachable
+        setupLight->setReachableKo(ParamHUE_CHOptReachable != 0 && !targetIsGrouped, koBase + 12);
+        #endif
 
         uint8_t lightType = ParamHUE_CHLightType;
         uint8_t effectiveLightType = lightType;
@@ -4050,9 +4060,9 @@ void HueGatewayModule::checkConnection()
 
 bool HueGatewayModule::receivesHueStatus(uint8_t channelIndex) const
 {
-    // Sensors and contacts only ever send Hue -> KNX; the ETS shows no sync direction for them.
+    // Sensors, contacts and buttons only ever send Hue -> KNX; the ETS shows no sync direction for them.
     const PT_HUEChannelType type = channelType(channelIndex);
-    if (type == PT_HUEChannelType::Bewegungsmelder || type == PT_HUEChannelType::Kontaktsensor)
+    if (type == PT_HUEChannelType::Bewegungsmelder || type == PT_HUEChannelType::Kontaktsensor || type == PT_HUEChannelType::Taster)
     {
         return true;
     }
@@ -4073,8 +4083,9 @@ void HueGatewayModule::scheduleStatusReads(bool includeLights)
         }
 
         const PT_HUEChannelType type = _devices[ch]->deviceType();
-        if (lightAt(ch) != nullptr)
+        if (HueGatewayLight* light = lightAt(ch))
         {
+            light->requestReachableRead();
             // A read that is already pending (command, room/zone still fading) is enough.
             if (!includeLights || _channelFastTrackRemaining[ch] > 0)
             {
@@ -4089,7 +4100,9 @@ void HueGatewayModule::scheduleStatusReads(bool includeLights)
                 readMs += kInitialReadSpacingMs;
             }
         }
-        else if (type == PT_HUEChannelType::Bewegungsmelder || type == PT_HUEChannelType::Kontaktsensor || type == PT_HUEChannelType::Steckdose)
+        else if (type == PT_HUEChannelType::Bewegungsmelder || type == PT_HUEChannelType::Kontaktsensor || type == PT_HUEChannelType::Steckdose
+                 || (type == PT_HUEChannelType::Taster && (static_cast<HueGatewayButton*>(_devices[ch])->hasReachableKo()
+                                                           || static_cast<HueGatewayButton*>(_devices[ch])->hasBatteryKo())))
         {
             _channelFastTrackRemaining[ch] = 1;
             _channelFastTrackNextMs[ch] = readMs;
@@ -4359,6 +4372,9 @@ void HueGatewayModule::refreshLightStatus(bool fastTrackOnly)
 
     uint8_t processedThisTick = 0;
     uint8_t lastProcessedIndex = _pollCursor;
+    std::vector<HueGatewayReachable> reachableStates; // read once per pass, for all lights
+    bool reachableStatesTried = false;
+    bool reachableStatesOk = false;
 
     for (int offset = 0; offset < MAX_LIGHTS && processedThisTick < kMaxChannelsPerTick; offset++)
     {
@@ -4477,6 +4493,29 @@ void HueGatewayModule::refreshLightStatus(bool fastTrackOnly)
                 markChannelDirty(i);
 #endif
 
+                // Not after every command, only when due or while the EventStream is down.
+                if (lightI->hasReachableKo() && (lightI->isReachableReadPending() || !fastTrackOnly))
+                {
+                    if (!reachableStatesTried)
+                    {
+                        reachableStatesTried = true;
+                        reachableStatesOk = _client->fetchZigbeeReachableAll(reachableStates);
+                    }
+                    if (reachableStatesOk)
+                    {
+                        lightI->setOwnerRid(channelSnapshot[j].ownerRid);
+                        lightI->clearReachableRead();
+                        for (const HueGatewayReachable& state : reachableStates)
+                        {
+                            if (state.ownerRid == lightI->getOwnerRid())
+                            {
+                                lightI->updateReachable(state.reachable);
+                                break;
+                            }
+                        }
+                    }
+                }
+
                 if (fastTrackDue)
                 {
                     if (_channelFastTrackRemaining[i] > 0)
@@ -4492,6 +4531,11 @@ void HueGatewayModule::refreshLightStatus(bool fastTrackOnly)
                     {
                         _channelFastTrackNextMs[i] = 0;
                         _channelGroupSettleMs[i] = 0; // settled state read, bridge updates count again
+                        if (lightI->isReachableReadPending()) // read failed, try again later
+                        {
+                            _channelFastTrackRemaining[i] = 1;
+                            _channelFastTrackNextMs[i] = now + kInitialReadRetryMs;
+                        }
                     }
                 }
                 break;
@@ -4527,6 +4571,25 @@ void HueGatewayModule::refreshLightStatus(bool fastTrackOnly)
                 if (_client->getContactState(contact->getContactRid(), cs))
                 {
                     contact->updateFromState(cs);
+                    readOk = true;
+                }
+            }
+            else if (type == PT_HUEChannelType::Taster)
+            {
+                auto* btn = static_cast<HueGatewayButton*>(_devices[i]);
+                // Not every switch has these services (no battery), so a missing value is
+                // no failure as long as the bridge answers.
+                readOk = (count > 0);
+                bool reachable = false;
+                if (btn->hasReachableKo() && _client->fetchZigbeeReachableByOwner(btn->getOwnerRid(), reachable))
+                {
+                    btn->updateReachable(reachable);
+                    readOk = true;
+                }
+                uint8_t batteryPercent = 0;
+                if (btn->hasBatteryKo() && _client->fetchBatteryByOwner(btn->getOwnerRid(), batteryPercent))
+                {
+                    btn->updateBattery(batteryPercent);
                     readOk = true;
                 }
             }
@@ -5977,7 +6040,7 @@ void HueGatewayModule::applyEventStreamUpdates(const HueGatewayEventLightUpdate*
                     _channelGroupSettleMs[i] = settleMs;
                 }
             }
-            else if (eventBrightnessUsable || (updates[u].hasOn && !updates[u].on))
+            else if (!light->isReachableReadPending() && (eventBrightnessUsable || (updates[u].hasOn && !updates[u].on)))
             {
                 _channelFastTrackRemaining[i] = 0;
                 _channelFastTrackNextMs[i] = 0;

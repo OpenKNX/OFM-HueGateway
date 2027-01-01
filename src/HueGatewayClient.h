@@ -56,6 +56,12 @@ struct HueGatewayEventLightUpdate
     uint8_t blue;
 };
 
+struct HueGatewayReachable
+{
+    String ownerRid;
+    bool reachable;
+};
+
 struct HueGatewayTargetInfo
 {
     String id;
@@ -407,6 +413,8 @@ public:
     bool fetchTamperByOwner(const String& ownerRid, bool& tampered);
     /** Liest Zigbee-Erreichbarkeit (über Besitzer-RID). */
     bool fetchZigbeeReachableByOwner(const String& ownerRid, bool& reachable);
+    /** Liest die Zigbee-Erreichbarkeit aller Geräte mit einer Anfrage. */
+    bool fetchZigbeeReachableAll(std::vector<HueGatewayReachable>& states);
     /** Rechnet den Hue-Wert light_level (10000 * log10(lux) + 1) in Lux um. */
     static float hueLightLevelToLux(int32_t level);
     /** Ermittelt die Besitzer-RID (Device) aus einer beliebigen Resource-Response. */

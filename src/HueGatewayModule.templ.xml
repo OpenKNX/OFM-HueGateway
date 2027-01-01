@@ -79,16 +79,16 @@
                 <Parameter Id="%AID%_UP-%TT%5%CC%006" Name="CH%C%MinBrightness" ParameterType="%AID%_PT-HUEBrightness" Offset="1" BitOffset="0" Text="Minimale Helligkeit" Value="1" SuffixText=" %" />
               </Union>
 
-              <!-- Optionale Kommunikationsobjekte (Bit-Flags für Sensor/Kontakt/Steckdose) -->
+              <!-- Optionale Kommunikationsobjekte (Bit-Flags je Gerätetyp) -->
               <Union SizeInBit="8">
                 <Memory CodeSegment="%MID%" Offset="87" BitOffset="0" />
-                <!-- Bit 0: Erreichbarkeit-KO (Sensor=KO3, Kontakt=KO9, Steckdose=KO9) -->
+                <!-- Bit 0: Erreichbarkeit-KO (Sensor=KO3, Kontakt/Steckdose/Taster=KO9, Licht=KO12) -->
                 <Parameter Id="%AID%_UP-%TT%5%CC%014" Name="CH%C%OptReachable" ParameterType="%AID%_PT-CheckBox" Offset="0" BitOffset="0" Text="Gerät erreichbar verwenden" Value="0" />
                 <!-- Bit 1: Temperatur-KO (Sensor=KO5, Kontakt=KO5) -->
                 <Parameter Id="%AID%_UP-%TT%5%CC%015" Name="CH%C%OptTemperature" ParameterType="%AID%_PT-CheckBox" Offset="0" BitOffset="1" Text="Temperatur verwenden" Value="0" />
                 <!-- Bit 2: Helligkeit/Lux-KO (Sensor=KO6) -->
                 <Parameter Id="%AID%_UP-%TT%5%CC%016" Name="CH%C%OptLux" ParameterType="%AID%_PT-CheckBox" Offset="0" BitOffset="2" Text="Helligkeit verwenden" Value="0" />
-                <!-- Bit 3: Batterie-KO (Sensor=KO4, Kontakt=KO4) -->
+                <!-- Bit 3: Batterie-KO (Sensor=KO4, Kontakt=KO4, Taster=KO11) -->
                 <Parameter Id="%AID%_UP-%TT%5%CC%017" Name="CH%C%OptBattery" ParameterType="%AID%_PT-CheckBox" Offset="0" BitOffset="3" Text="Batterie verwenden" Value="0" />
                 <!-- Bit 4: Sabotagemelder-KO (Kontakt=KO3) -->
                 <Parameter Id="%AID%_UP-%TT%5%CC%018" Name="CH%C%OptTamper" ParameterType="%AID%_PT-CheckBox" Offset="0" BitOffset="4" Text="Sabotage verwenden" Value="0" />
@@ -629,6 +629,8 @@
               <ComObject Id="%AID%_O-%TT%5%CC%010" Name="CH%C%HCLLockStatus" Text="Status Sperre Lichtmanager" FunctionText="Hue %C%: Ausgang" Number="%K10%" ObjectSize="1 Bit" ReadFlag="Enabled" WriteFlag="Disabled" CommunicationFlag="Enabled" TransmitFlag="Enabled" UpdateFlag="Enabled" ReadOnInitFlag="Disabled" DatapointType="DPST-1-11" />
               <!-- KO-Slot 11: Szene (DPT 18.001, Bit7=Speichern/Abrufen, Bits0-5=Szene 0-63) -->
               <ComObject Id="%AID%_O-%TT%5%CC%011" Name="CH%C%Scene" Text="Szene" FunctionText="Hue %C%: Eingang, Szene" Number="%K11%" ObjectSize="1 Byte" ReadFlag="Disabled" WriteFlag="Enabled" CommunicationFlag="Enabled" TransmitFlag="Disabled" UpdateFlag="Disabled" ReadOnInitFlag="Disabled" DatapointType="DPST-18-1" />
+              <!-- KO-Slot 12: Licht: Gerät erreichbar -->
+              <ComObject Id="%AID%_O-%TT%5%CC%012" Name="CH%C%LightReachable" Text="Gerät erreichbar" FunctionText="Hue %C%: Ausgang, Erreichbar=1" Number="%K12%" ObjectSize="1 Bit" ReadFlag="Enabled" WriteFlag="Disabled" CommunicationFlag="Enabled" TransmitFlag="Enabled" UpdateFlag="Enabled" ReadOnInitFlag="Disabled" DatapointType="DPST-1-2" />
             </ComObjectTable>
 
             <ComObjectRefs>
@@ -661,8 +663,12 @@
               <ComObjectRef Id="%AID%_O-%TT%5%CC%006_R-%TT%5%CC%00602" RefId="%AID%_O-%TT%5%CC%006" Text="{{0:Hue %C%}}: Helligkeit (Lux)" FunctionText="Helligkeit (Lux)" DatapointType="DPST-9-4" ReadFlag="Enabled" WriteFlag="Disabled" TransmitFlag="Enabled" TextParameterRefId="%AID%_P-%TT%5%CC%000_R-%TT%5%CC%00001" />
               <!-- Kontaktsensor: Sabotage (KO-Slot 3, DPST-1-1, nur Senden) -->
               <ComObjectRef Id="%AID%_O-%TT%5%CC%003_R-%TT%5%CC%00305" RefId="%AID%_O-%TT%5%CC%003" Text="{{0:Hue %C%}}: Sabotage" FunctionText="Sabotagekontakt ausgelöst (1=ja)" DatapointType="DPST-1-1" ReadFlag="Enabled" WriteFlag="Disabled" TransmitFlag="Enabled" TextParameterRefId="%AID%_P-%TT%5%CC%000_R-%TT%5%CC%00001" />
-              <!-- Kontakt/Steckdose: Gerät erreichbar (KO-Slot 9, DPST-1-2, nur Senden) -->
+              <!-- Kontakt/Steckdose/Taster: Gerät erreichbar (KO-Slot 9, DPST-1-2, nur Senden) -->
               <ComObjectRef Id="%AID%_O-%TT%5%CC%009_R-%TT%5%CC%00903" RefId="%AID%_O-%TT%5%CC%009" Text="{{0:Hue %C%}}: Gerät erreichbar" FunctionText="Gerät erreichbar (1=ja)" DatapointType="DPST-1-2" ReadFlag="Enabled" WriteFlag="Disabled" TransmitFlag="Enabled" TextParameterRefId="%AID%_P-%TT%5%CC%000_R-%TT%5%CC%00001" />
+              <!-- Licht: Gerät erreichbar (KO-Slot 12, DPST-1-2, nur Senden) -->
+              <ComObjectRef Id="%AID%_O-%TT%5%CC%012_R-%TT%5%CC%01201" RefId="%AID%_O-%TT%5%CC%012" Text="{{0:Hue %C%}}: Gerät erreichbar" FunctionText="Gerät erreichbar (1=ja)" TextParameterRefId="%AID%_P-%TT%5%CC%000_R-%TT%5%CC%00001" />
+              <!-- Taster: Batterie (KO-Slot 11, DPST-5-1, nur Senden) -->
+              <ComObjectRef Id="%AID%_O-%TT%5%CC%011_R-%TT%5%CC%01103" RefId="%AID%_O-%TT%5%CC%011" Text="{{0:Hue %C%}}: Batterie" FunctionText="Batterie-Ladung (0-100%)" DatapointType="DPST-5-1" ReadFlag="Enabled" WriteFlag="Disabled" TransmitFlag="Enabled" TextParameterRefId="%AID%_P-%TT%5%CC%000_R-%TT%5%CC%00001" />
               <!-- Szene (KO-Slot 11, DPST-18-1, Speichern aktiv) -->
               <ComObjectRef Id="%AID%_O-%TT%5%CC%011_R-%TT%5%CC%01101" RefId="%AID%_O-%TT%5%CC%011" Text="{{0:Hue %C%}}: Szene" FunctionText="Szene" DatapointType="DPST-18-1" TextParameterRefId="%AID%_P-%TT%5%CC%000_R-%TT%5%CC%00001" />
               <!-- Szene (KO-Slot 11, DPST-17-1, Speichern nicht aktiv) -->
@@ -859,6 +865,18 @@
                           <choose ParamRefId="%AID%_UP-%TT%5%CC%002_R-%TT%5%CC%00201">
                             <when test=">=1">
                               <ParameterRefRef RefId="%AID%_UP-%TT%5%CC%006_R-%TT%5%CC%00601" HelpContext="HUE-Minimale-Helligkeit" />
+                            </when>
+                          </choose>
+                          <!-- Optionale KOs (nur einzelne Leuchte mit Hue→KNX) -->
+                          <choose ParamRefId="%AID%_UP-%TT%5%CC%009_R-%TT%5%CC%00901">
+                            <when test="0">
+                              <choose ParamRefId="%AID%_UP-%TT%5%CC%004_R-%TT%5%CC%00401">
+                                <when test=">=1">
+                                  <ParameterSeparator Id="%AID%_PS-%TT%5%CC%CH%C%_LightOptLine" Text="" UIHint="HorizontalRuler" />
+                                  <ParameterSeparator Id="%AID%_PS-%TT%5%CC%CH%C%_LightOptHdr" Text="Optionale Kommunikationsobjekte" UIHint="Headline" />
+                                  <ParameterRefRef RefId="%AID%_UP-%TT%5%CC%014_R-%TT%5%CC%01401" HelpContext="HUE-Geraet-erreichbar-verwenden" />
+                                </when>
+                              </choose>
                             </when>
                           </choose>
                           <!-- Szenensteuerung -->
@@ -1663,6 +1681,11 @@
                             </when>
                           </choose>
 
+                          <ParameterSeparator Id="%AID%_PS-%TT%5%CC%CH%C%_BtnOptLine" Text="" UIHint="HorizontalRuler" />
+                          <ParameterSeparator Id="%AID%_PS-%TT%5%CC%CH%C%_BtnOptHdr" Text="Optionale Kommunikationsobjekte" UIHint="Headline" />
+                          <ParameterRefRef RefId="%AID%_UP-%TT%5%CC%017_R-%TT%5%CC%01701" HelpContext="HUE-Batterie-verwenden" />
+                          <ParameterRefRef RefId="%AID%_UP-%TT%5%CC%014_R-%TT%5%CC%01401" HelpContext="HUE-Geraet-erreichbar-verwenden" />
+
                           <!-- Polling-Intervall -->
                           <ParameterSeparator Id="%AID%_PS-%TT%5%CC%CH%C%_BtnSyncLine" Text="" UIHint="HorizontalRuler" />
                           <ParameterSeparator Id="%AID%_PS-%TT%5%CC%CH%C%_BtnSyncHdr" Text="Abfrage" UIHint="Headline" />
@@ -1835,6 +1858,20 @@
                             </choose>
                           </when>
                         </choose>
+                        <!-- Gerät erreichbar: nur einzelne Leuchte mit Hue→KNX -->
+                        <choose ParamRefId="%AID%_UP-%TT%5%CC%009_R-%TT%5%CC%00901">
+                          <when test="0">
+                            <choose ParamRefId="%AID%_UP-%TT%5%CC%004_R-%TT%5%CC%00401">
+                              <when test=">=1">
+                                <choose ParamRefId="%AID%_UP-%TT%5%CC%014_R-%TT%5%CC%01401">
+                                  <when test="1">
+                                    <ComObjectRefRef RefId="%AID%_O-%TT%5%CC%012_R-%TT%5%CC%01201" />
+                                  </when>
+                                </choose>
+                              </when>
+                            </choose>
+                          </when>
+                        </choose>
                       </when>
 
                       <!-- Gerätetyp Bewegungsmelder – Status Bewegung (KO-Slot 0) + optionale KOs -->
@@ -2001,6 +2038,17 @@
                                 <ComObjectRefRef RefId="%AID%_O-%TT%5%CC%008_R-%TT%5%CC%00823" />
                               </when>
                             </choose>
+                          </when>
+                        </choose>
+                        <!-- ===== Optionale KOs: Batterie (KO-Slot 11), Gerät erreichbar (KO-Slot 9) ===== -->
+                        <choose ParamRefId="%AID%_UP-%TT%5%CC%017_R-%TT%5%CC%01701">
+                          <when test="1">
+                            <ComObjectRefRef RefId="%AID%_O-%TT%5%CC%011_R-%TT%5%CC%01103" />
+                          </when>
+                        </choose>
+                        <choose ParamRefId="%AID%_UP-%TT%5%CC%014_R-%TT%5%CC%01401">
+                          <when test="1">
+                            <ComObjectRefRef RefId="%AID%_O-%TT%5%CC%009_R-%TT%5%CC%00903" />
                           </when>
                         </choose>
                       </when>

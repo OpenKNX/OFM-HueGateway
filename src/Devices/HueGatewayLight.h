@@ -136,6 +136,22 @@ public:
     bool isOn() const override { return _on; }
     uint8_t getBrightness() const override { return _brightness; }
     bool isReachable() const override { return _reachable; }
+
+    /** Enables the Reachable-KO (slot 12, DPST-1-2); single lights only. */
+    void setReachableKo(bool enabled, uint16_t koReachable);
+    bool hasReachableKo() const { return _optReachable; }
+
+    /** A read of the reachability is due (after setup and after a reconnect). */
+    bool isReachableReadPending() const { return _optReachable && _reachableReadPending; }
+    void requestReachableRead() { _reachableReadPending = true; }
+    void clearReachableRead() { _reachableReadPending = false; }
+
+    /** Updates the reachability and sends it to KNX if changed. */
+    void updateReachable(bool reachable);
+    void applyServiceUpdate(const HueGatewayEventSensorUpdate& update) override;
+
+    void setOwnerRid(const String& rid) { _ownerRid = rid; }
+    String getOwnerRid() const override { return _ownerRid; }
     uint16_t getColorTempKelvin() const { return _currentKelvin; }
     uint8_t getRed() const { return _currentRed; }
     uint8_t getGreen() const { return _currentGreen; }
@@ -208,6 +224,10 @@ private:
     bool _on;
     uint8_t _brightness;  // 0-254 (Hue API Range)
     bool _reachable;
+    String _ownerRid;       // device RID, for reachability; empty for rooms/zones
+    bool _optReachable = false;
+    bool _reachableReadPending = false;
+    uint16_t _koReachable = 0;
     uint8_t _currentRed;
     uint8_t _currentGreen;
     uint8_t _currentBlue;
